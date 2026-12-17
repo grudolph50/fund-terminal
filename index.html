@@ -1,0 +1,46 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Fund Term">
+<meta name="theme-color" content="#000000">
+<link rel="manifest" href="manifest.json">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="styles.css">
+<title>Fund Terminal</title>
+</head>
+<body>
+<div id="app">
+  <header id="top">
+    <div id="brand"><span class="inv">FUND TERMINAL</span> <span id="fundname"></span></div>
+    <div id="ticker-tape"></div>
+    <div id="clock"></div>
+  </header>
+  <form id="cmdbar" autocomplete="off">
+    <span class="prompt">&gt;</span>
+    <input id="cmd" type="text" autocapitalize="characters" autocorrect="off" spellcheck="false" placeholder="TYPE A COMMAND (HELP) AND PRESS GO">
+    <button type="submit" class="key go">GO</button>
+  </form>
+  <div id="status"></div>
+  <main id="main"></main>
+  <nav id="fkeys">
+    <button class="key red" data-cmd="BACK">&lt; BACK</button>
+    <button class="key yel" data-cmd="PORT">PORT</button>
+    <button class="key yel" data-cmd="EVTS">EVTS</button>
+    <button class="key yel" data-cmd="JRNL">JRNL</button>
+    <button class="key yel" data-cmd="PERF">PERF</button>
+    <button class="key yel" data-cmd="DECS">DECS</button>
+    <button class="key yel" data-cmd="CNST">CNST</button>
+    <button class="key yel" data-cmd="BMK">BMK</button>
+    <button class="key yel" data-cmd="DATA">DATA</button>
+    <button class="key grn" data-cmd="HELP">HELP</button>
+  </nav>
+</div>
+<script src="app.js"></script>
+</body>
+</html>

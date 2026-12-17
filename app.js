@@ -1,0 +1,802 @@
+'use strict';
+/* =====================================================================
+   FUND TERMINAL — a portfolio manager's companion
+   All data lives on-device (IndexedDB). Backup with DATA > BACKUP.
+   ===================================================================== */
+
+// ---------- utilities ----------
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const uid = () => Math.random().toString(36).slice(2, 9) + Date.now().toString(36).slice(-4);
+const ymd = d => d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+const today = () => ymd(new Date());
+const days = (a, b) => (Date.parse(b) - Date.parse(a)) / 864e5;
+const addDays = (d, n) => ymd(new Date(Date.parse(d + 'T12:00:00') + n * 864e5));
+const num = v => { const x = parseFloat(String(v ?? '').replace(/[$,%\s]/g, '')); return isFinite(x) ? x : null; };
+const fmt$ = (v, dp = 0) => v == null || !isFinite(v) ? '—' : (v < 0 ? '-' : '') + '$' + Math.abs(v).toLocaleString('en-US', { minimumFractionDigits: dp, maximumFractionDigits: dp });
+const fmtN = (v, dp = 2) => v == null || !isFinite(v) ? '—' : v.toLocaleString('en-US', { minimumFractionDigits: dp, maximumFractionDigits: dp });
+const pct = (v, dp = 2) => v == null || !isFinite(v) ? '—' : (v > 0 ? '+' : '') + (v * 100).toFixed(dp) + '%';
+const bps = v => v == null || !isFinite(v) ? '—' : (v > 0 ? '+' : '') + Math.round(v * 1e4);
+const cls = v => v == null || !isFinite(v) || Math.abs(v) < 1e-12 ? '' : v > 0 ? 'up' : 'dn';
+const conv = n => n ? '■'.repeat(n) + '□'.repeat(5 - n) : '—';
+const SHORT = { INTACT: 'INTACT', STRENGTHENED: 'STRONG', WEAKENED: 'WEAK', BROKEN: 'BROKEN' };
+const ACT_CODE = { INITIATE: 'I', ADD: 'A', TRIM: 'T', EXIT: 'X' };
+const FUNCS = ['HELP', 'PORT', 'POS', 'NEW', 'EDIT', 'THES', 'RVW', 'JRNL', 'EVTS', 'EARN', 'PERF', 'DECS', 'WHY', 'BMK', 'CNST', 'DATA', 'BACK', 'NAME', 'DEMO', 'STAT'];
+
+// ---------- storage ----------
+const DB = {
+  _db: null,
+  open() {
+    if (this._db) return Promise.resolve(this._db);
+    return new Promise((res, rej) => {
+      const r = indexedDB.open('fund-terminal', 1);
+      r.onupgradeneeded = () => r.result.createObjectStore('kv');
+      r.onsuccess = () => { this._db = r.result; res(r.result); };
+      r.onerror = () => rej(r.error);
+    });
+  },
+  async get(k) { const db = await this.open(); return new Promise((res, rej) => { const q = db.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); }); },
+  async set(k, v) { const db = await this.open(); return new Promise((res, rej) => { const tx = db.transaction('kv', 'readwrite'); tx.objectStore('kv').put(v, k); tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); }); },
+};
+
+const emptyState = () => ({
+  schema: 1,
+  fund: { name: 'MY FUND', inception: today() },
+  positions: {},          // TICKER -> {ticker,name,sector,status:WATCH|ACTIVE|CLOSED,created}
+  theses: [],             // append-only versions {id,ticker,version,date,reason,thesis,variant,catalysts,risks,kill,target,horizon,conviction,targetWeight}
+  reviews: [],            // {id,ticker,date,verdict,note}
+  journal: [],            // {id,date,title,body,tickers:[]}
+  events: [],             // {id,ticker,date,time,type:'EARN',source,pre:{expect,change},post:{what,action,impact}}
+  statements: [],         // see STATEMENT_FORMAT.md
+  rationales: {},         // txnId -> {text,date}
+  benchmarks: [{ id: 'SPX', name: 'S&P 500', mix: [{ ticker: 'SPY', weight: 1 }] }],
+  primaryBench: 'SPX',
+  benchPrices: {},        // TICKER -> {date: close}
+  prices: {},             // TICKER -> {date: close}  (any ticker; feeds decision scoring after exits)
+  lastBackup: null,
+});
+let S = emptyState();
+async function save() { await DB.set('state', S); }
+
+// ---------- domain helpers ----------
+const tickers = () => Object.keys(S.positions).sort();
+const thesesFor = t => S.theses.filter(x => x.ticker === t).sort((a, b) => a.version - b.version);
+const currentThesis = t => { const v = thesesFor(t); return v[v.length - 1] || null; };
+const reviewsFor = t => S.reviews.filter(x => x.ticker === t).sort((a, b) => b.date.localeCompare(a.date));
+const lastReview = t => reviewsFor(t)[0] || null;
+const eventsFor = t => S.events.filter(e => e.ticker === t).sort((a, b) => a.date.localeCompare(b.date));
+const nextEarn = t => eventsFor(t).find(e => e.date >= today()) || null;
+const statementsSorted = () => [...S.statements].sort((a, b) => a.periodEnd.localeCompare(b.periodEnd));
+const latestStatement = () => { const s = statementsSorted(); return s[s.length - 1] || null; };
+const primaryBench = () => S.benchmarks.find(b => b.id === S.primaryBench) || S.benchmarks[0];
+
+function priceAt(series, date) {
+  if (!series) return null;
+  let best = null, bd = '';
+  for (const d in series) if (d <= date && d > bd) { bd = d; best = series[d]; }
+  return best;
+}
+// every price we know for a ticker: statement marks + price feed + benchmark feed
+function markSeries(t) {
+  const s = Object.assign({}, S.benchPrices[t] || {}, S.prices[t] || {});
+  for (const st of S.statements) for (const h of st.holdings || []) if (h.ticker === t && h.price) s[st.periodEnd] = h.price;
+  return s;
+}
+function latestMark(t) {
+  const s = markSeries(t); let bd = '', p = null;
+  for (const d in s) if (d > bd) { bd = d; p = s[d]; }
+  return p == null ? null : { date: bd, price: p };
+}
+function benchReturn(b, start, end) {
+  if (!b) return null;
+  let r = 0;
+  for (const c of b.mix) {
+    const s = S.benchPrices[c.ticker] || S.prices[c.ticker];
+    const p0 = priceAt(s, start), p1 = priceAt(s, end);
+    if (p0 == null || p1 == null) return null;
+    r += c.weight * (p1 / p0 - 1);
+  }
+  return r;
+}
+
+// ---------- PERFORMANCE ENGINE ----------
+// One statement = one period. Contribution per position uses Modified Dietz:
+//   P&L_i   = MV_end - MV_start - buys + sells + income
+//   denom   = NAV_start + Σ(external flow × fraction of period remaining)
+//   contrib = P&L_i / denom ;  fund return = (NAV_end - NAV_start - flows) / denom
+function analyzePeriod(prev, cur) {
+  const h0 = {}, h1 = {};
+  for (const h of prev.holdings || []) h0[h.ticker] = h;
+  for (const h of cur.holdings || []) h1[h.ticker] = h;
+  const start = prev.periodEnd, end = cur.periodEnd;
+  const len = Math.max(1, days(start, end));
+  const txns = [...(cur.transactions || [])].sort((a, b) => a.date.localeCompare(b.date));
+  const set = new Set([...Object.keys(h0), ...Object.keys(h1)]);
+  txns.forEach(t => t.ticker && ['BUY', 'SELL', 'DIV'].includes(t.type) && set.add(t.ticker));
+  const pos = {};
+  for (const t of set) pos[t] = { ticker: t, qty0: h0[t]?.qty || 0, px0: h0[t]?.price || 0, qty1: h1[t]?.qty || 0, px1: h1[t]?.price || 0, buys: 0, sells: 0, income: 0, actions: [] };
+  const running = {}; for (const t of set) running[t] = pos[t].qty0;
+  let flows = 0, wflows = 0; const decisions = [];
+  for (const t of txns) {
+    const w = Math.min(1, Math.max(0, days(t.date, end) / len));
+    if (t.type === 'DEP' || t.type === 'WD') { const f = t.type === 'DEP' ? Math.abs(t.amount) : -Math.abs(t.amount); flows += f; wflows += f * w; continue; }
+    const p = t.ticker && pos[t.ticker]; if (!p) continue;
+    if (t.type === 'BUY') {
+      p.buys += Math.abs(t.amount);
+      const action = running[t.ticker] <= 1e-9 ? 'INITIATE' : 'ADD';
+      running[t.ticker] += Math.abs(t.qty);
+      p.actions.push(action);
+      decisions.push({ id: t.id, date: t.date, ticker: t.ticker, action, qty: Math.abs(t.qty), price: t.price ?? Math.abs(t.amount / t.qty), amount: Math.abs(t.amount), periodEnd: end, posAfter: running[t.ticker] });
+    } else if (t.type === 'SELL') {
+      p.sells += Math.abs(t.amount);
+      running[t.ticker] -= Math.abs(t.qty);
+      const action = running[t.ticker] <= 1e-9 ? 'EXIT' : 'TRIM';
+      p.actions.push(action);
+      decisions.push({ id: t.id, date: t.date, ticker: t.ticker, action, qty: Math.abs(t.qty), price: t.price ?? Math.abs(t.amount / t.qty), amount: Math.abs(t.amount), periodEnd: end, posAfter: Math.max(0, running[t.ticker]) });
+    } else if (t.type === 'DIV') p.income += t.amount;
+  }
+  const nav0 = prev.nav, nav1 = cur.nav, denom = nav0 + wflows;
+  const rows = Object.values(pos).map(p => {
+    const mv0 = p.qty0 * p.px0, mv1 = p.qty1 * p.px1, pnl = mv1 - mv0 - p.buys + p.sells + p.income;
+    return { ...p, mv0, mv1, pnl, contrib: denom ? pnl / denom : 0, w0: nav0 ? mv0 / nav0 : 0, w1: nav1 ? mv1 / nav1 : 0 };
+  }).sort((a, b) => b.contrib - a.contrib);
+  const fundPnl = nav1 - nav0 - flows, posPnl = rows.reduce((s, r) => s + r.pnl, 0);
+  const ret = denom ? fundPnl / denom : 0;
+  return { start, end, nav0, nav1, flows, ret, fundPnl, rows, other: fundPnl - posPnl, otherContrib: denom ? (fundPnl - posPnl) / denom : 0, decisions, bench: benchReturn(primaryBench(), start, end) };
+}
+function history() {
+  const st = statementsSorted(), out = [];
+  for (let i = 0; i < st.length; i++) {
+    const prev = i ? st[i - 1] : (st[i].opening ? { nav: st[i].opening.nav, holdings: st[i].opening.holdings || [], periodEnd: st[i].periodStart } : null);
+    if (prev) out.push(analyzePeriod(prev, st[i]));
+  }
+  return out;
+}
+const chain = rs => rs.reduce((a, r) => r == null || a == null ? null : a * (1 + r), 1) - 1;
+function scoreDecision(d, asOf) {
+  const series = markSeries(d.ticker);
+  const at = asOf || latestMark(d.ticker)?.date;
+  const pNow = at ? priceAt(series, at) : null;
+  if (pNow == null || !d.price || at <= d.date) return { pNow: null };
+  const sign = (d.action === 'INITIATE' || d.action === 'ADD') ? 1 : -1;
+  const move = pNow / d.price - 1;
+  const b = benchReturn(primaryBench(), d.date, at);
+  return { pNow, at, move, impact: sign * d.qty * (pNow - d.price), rel: b == null ? null : sign * (move - b), good: sign * move > 0 };
+}
+
+// ---------- live data feed (nightly GitHub Action writes data/*.json) ----------
+async function pullFeeds() {
+  let msg = [];
+  try {
+    const r = await fetch('data/earnings.json', { cache: 'no-store' });
+    if (r.ok) {
+      const j = await r.json(); const mine = new Set(tickers()); let n = 0;
+      for (const e of j.events || []) {
+        if (!mine.has(e.ticker)) continue;
+        const ex = S.events.find(x => x.ticker === e.ticker && x.type === 'EARN' && Math.abs(days(x.date, e.date)) <= 20 && x.source === 'feed');
+        if (ex) { if (ex.date !== e.date || ex.time !== e.time) { ex.date = e.date; ex.time = e.time; n++; } }
+        else if (!S.events.some(x => x.ticker === e.ticker && x.date === e.date)) { S.events.push({ id: uid(), ticker: e.ticker, date: e.date, time: e.time || '', type: 'EARN', source: 'feed', pre: {}, post: {} }); n++; }
+      }
+      if (n) msg.push(n + ' EARNINGS DATES UPDATED');
+    }
+  } catch (e) { /* offline or no feed yet */ }
+  try {
+    const r = await fetch('data/prices.json', { cache: 'no-store' });
+    if (r.ok) {
+      const j = await r.json();
+      for (const [t, ser] of Object.entries(j.prices || {})) { S.benchPrices[t] = Object.assign(S.benchPrices[t] || {}, ser); }
+    }
+  } catch (e) { }
+  if (msg.length) { await save(); status(msg.join(' · ')); }
+}
+
+// ---------- router ----------
+const hist = [];
+let current = 'PORT';
+function status(m, err) { const el = $('#status'); el.textContent = m || ''; el.className = err ? 'err' : ''; }
+function go(raw, push = true) {
+  const parts = String(raw || '').trim().toUpperCase().split(/\s+/).filter(Boolean);
+  if (!parts.length) return;
+  if (parts[0] === 'BACK') { hist.pop(); const p = hist.pop(); return go(p || 'PORT'); }
+  let fn, tk, args;
+  if (FUNCS.includes(parts[0])) { fn = parts[0]; tk = parts[1]; args = parts.slice(1); }
+  else if (parts[1] && FUNCS.includes(parts[1])) { tk = parts[0]; fn = parts[1]; args = [parts[0], ...parts.slice(2)]; }
+  else { tk = parts[0]; fn = 'POS'; args = [tk]; }
+  const screen = SCREENS[fn];
+  if (!screen) return status('UNKNOWN FUNCTION: ' + fn, true);
+  const key = [fn, ...args].join(' ');
+  try {
+    const html = screen(args, String(raw).trim());
+    if (html === false) return;
+    $('#main').innerHTML = html;
+    $('#main').scrollTop = 0;
+    current = key;
+    if (push && hist[hist.length - 1] !== key) hist.push(key);
+    if (hist.length > 60) hist.shift();
+    $('#cmd').value = '';
+    status('');
+    const first = $('#main [autofocus]'); if (first && !('ontouchstart' in window)) first.focus();
+  } catch (e) { console.error(e); status('ERROR: ' + e.message, true); }
+}
+const refresh = () => go(current, false);
+const need = t => { if (!t) throw new Error('TICKER REQUIRED, E.G. "AAPL POS"'); if (!S.positions[t]) throw new Error(t + ' NOT FOUND — CREATE WITH "NEW ' + t + '"'); return t; };
+
+// ---------- screens ----------
+const SCREENS = {};
+const bar = (l, r = '') => `<div class="bar"><span>${l}</span><span class="r">${r}</span></div>`;
+const stat = (k, v, c = '') => `<div class="stat"><div class="k">${k}</div><div class="v ${c}">${v}</div></div>`;
+const btn = (label, cmd, color = 'yel') => `<button class="key sm ${color}" type="button" data-cmd="${esc(cmd)}">${label}</button>`;
+const act = a => `<span class="act ${ACT_CODE[a]}" title="${a}">${ACT_CODE[a]}</span>`;
+
+SCREENS.HELP = () => `
+<div class="title"><h1>HELP &lt;GO&gt;</h1><span class="sub">TYPE A COMMAND, OR "TICKER FUNCTION" (E.G. NVDA THES)</span></div>
+<pre class="help">${esc(`FUND
+  PORT                 Fund overview: positions, conviction, weights, reviews
+  PERF                 Returns vs benchmark + contribution by position, every statement
+  PERF 2026-11-30      Detail for one statement period
+  DECS                 Decision ledger: every INITIATE / ADD / TRIM / EXIT, scored to date
+  CNST                 Consistency scorecard
+  BMK                  Benchmarks, incl. custom mixes (e.g. 60% SPY / 40% AGG)
+
+POSITIONS
+  NEW XYZ              Underwrite a new position (or watchlist idea)
+  XYZ                  Position page  (same as XYZ POS)
+  XYZ EDIT             Revise thesis -> creates a new, permanent version
+  XYZ THES             Thesis history with changes highlighted
+  XYZ RVW              Thesis review: INTACT / STRENGTHENED / WEAKENED / BROKEN
+
+NOTES & CALENDAR
+  JRNL                 Strategy journal
+  EVTS                 Earnings calendar     EVTS 2027-01  jumps to a month
+  XYZ EARN             Earnings prep (before) and debrief (after)
+  WHY <id>             Write the rationale for a trade
+
+DATA
+  DATA                 Import statements, backup / restore, settings
+  NAME MY CAPITAL      Rename the fund
+  DEMO                 Load sample data (only when empty)
+
+KEYS: GO / ENTER runs · BACK (red) returns · tap any cyan text or row to open it`)}</pre>`;
+
+SCREENS.PORT = () => {
+  const ls = latestStatement(), H = history(), lastP = H[H.length - 1];
+  const held = {}; (ls?.holdings || []).forEach(h => held[h.ticker] = h);
+  const cum = {}; H.forEach(p => p.rows.forEach(r => cum[r.ticker] = (cum[r.ticker] || 0) + r.contrib));
+  const ytdStart = new Date().getFullYear() + '-01-01';
+  const ytd = chain(H.filter(p => p.end >= ytdStart).map(p => p.ret));
+  const ytdB = chain(H.filter(p => p.end >= ytdStart).map(p => p.bench));
+  const order = { ACTIVE: 0, WATCH: 1, CLOSED: 2 };
+  const ts = tickers().sort((a, b) => (order[S.positions[a].status] - order[S.positions[b].status]) || ((held[b]?.mv || 0) - (held[a]?.mv || 0)) || a.localeCompare(b));
+  const rows = ts.map(t => {
+    const p = S.positions[t], th = currentThesis(t), rv = lastReview(t), ne = nextEarn(t), h = held[t];
+    const aw = h && ls.nav ? (h.qty * h.price) / ls.nav : null;
+    const stale = !rv || days(rv.date, today()) > 90;
+    return `<tr data-cmd="${t} POS">
+      <td class="y">${t}</td><td>${esc(p.name || '')}</td><td class="muted">${p.status}</td>
+      <td class="conv">${conv(th?.conviction)}</td>
+      <td class="n">${th?.targetWeight != null ? th.targetWeight.toFixed(1) + '%' : '—'}</td>
+      <td class="n">${aw != null ? (aw * 100).toFixed(1) + '%' : '—'}</td>
+      <td class="n ${cls(cum[t])}">${cum[t] != null ? bps(cum[t]) : '—'}</td>
+      <td>${th ? 'v' + th.version : '<span class="flag">NO THESIS</span>'}</td>
+      <td>${rv ? `<span class="verdict ${rv.verdict}">${SHORT[rv.verdict]}</span> <span class="${stale ? 'flag' : 'muted'}">${rv.date}</span>` : (p.status !== 'CLOSED' ? '<span class="flag">NONE</span>' : '—')}</td>
+      <td>${ne ? `<span class="c">${ne.date}</span> <span class="muted">${ne.time || ''}</span>` : '—'}</td></tr>`;
+  }).join('');
+  return `
+<div class="title"><h1>${esc(S.fund.name)}</h1><span class="sub">PORTFOLIO OVERVIEW · PORT &lt;GO&gt;</span></div>
+<div class="stats">
+  ${stat('NAV' + (ls ? ' @ ' + ls.periodEnd : ''), ls ? fmt$(ls.nav) : '—')}
+  ${stat('LAST PERIOD', lastP ? pct(lastP.ret) : '—', cls(lastP?.ret))}
+  ${stat('YTD', H.length ? pct(ytd) : '—', cls(ytd))}
+  ${stat('YTD ' + esc(primaryBench()?.id || 'BMK'), ytdB != null && H.length ? pct(ytdB) : '—', cls(ytdB))}
+  ${stat('ACTIVE / WATCH', ts.filter(t => S.positions[t].status === 'ACTIVE').length + ' / ' + ts.filter(t => S.positions[t].status === 'WATCH').length)}
+  ${stat('CASH', ls ? fmt$(ls.cash) : '—')}
+</div>
+${bar('POSITIONS', btn('+ NEW', 'NEW', 'grn'))}
+${ts.length ? `<div class="scrollx"><table><tr><th>TKR</th><th>NAME</th><th>STATUS</th><th>CONV</th><th class="n">TGT WT</th><th class="n">ACT WT</th><th class="n">CTR bps</th><th>THESIS</th><th>LAST REVIEW</th><th>NEXT EARN</th></tr>${rows}</table></div>`
+      : `<p class="muted">NO POSITIONS YET. TYPE <span class="y">NEW TICKER</span> TO UNDERWRITE ONE, OR <span class="link" data-cmd="DEMO">DEMO</span> TO EXPLORE WITH SAMPLE DATA.</p>`}`;
+};
+
+const thesisFields = [
+  ['thesis', 'THESIS — WHY DO WE OWN IT?', 'textarea'],
+  ['variant', 'VARIANT VIEW — WHERE IS THE MARKET WRONG?', 'textarea'],
+  ['catalysts', 'CATALYSTS & TIMELINE', 'textarea'],
+  ['risks', 'KEY RISKS', 'textarea'],
+  ['kill', 'KILL CRITERIA — WHAT PROVES ME WRONG?', 'textarea'],
+];
+function thesisForm(t, cur, isNew) {
+  const p = S.positions[t] || {};
+  return `<form class="f" data-form="thesis" data-ticker="${t}" data-new="${isNew ? 1 : 0}">
+  ${isNew ? `<div class="row">
+    <div><label>TICKER</label><input name="ticker" value="${esc(t)}" required ${t ? 'readonly' : 'autofocus'}></div>
+    <div><label>COMPANY NAME</label><input name="name" value="${esc(p.name || '')}"></div>
+    <div><label>SECTOR</label><input name="sector" value="${esc(p.sector || '')}"></div>
+    <div><label>STATUS</label><select name="status"><option>ACTIVE</option><option>WATCH</option></select></div>
+  </div>` : `<label>REASON FOR CHANGE (REQUIRED — THIS IS WHAT YOU'LL JUDGE YOURSELF ON LATER)</label><input name="reason" required autofocus>`}
+  ${thesisFields.map(([k, l]) => `<label>${l}</label><textarea name="${k}">${esc(cur?.[k] || '')}</textarea>`).join('')}
+  <div class="row">
+    <div><label>PRICE TARGET</label><input name="target" inputmode="decimal" value="${cur?.target ?? ''}"></div>
+    <div><label>HORIZON</label><input name="horizon" value="${esc(cur?.horizon || '')}" placeholder="E.G. 18-24 MONTHS"></div>
+    <div><label>CONVICTION (1-5)</label><select name="conviction">${[1, 2, 3, 4, 5].map(n => `<option ${cur?.conviction === n ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
+    <div><label>TARGET WEIGHT %</label><input name="targetWeight" inputmode="decimal" value="${cur?.targetWeight ?? ''}"></div>
+  </div>
+  <div class="btns"><button class="key grn" type="submit">SAVE ${isNew ? 'UNDERWRITING' : 'NEW VERSION'}</button>${btn('CANCEL', 'BACK', 'red')}</div>
+</form>`;
+}
+SCREENS.NEW = ([t]) => {
+  if (t && S.positions[t]) { status(t + ' ALREADY EXISTS — USE ' + t + ' EDIT'); return SCREENS.POS([t]); }
+  return `<div class="title"><h1>UNDERWRITE ${esc(t || 'NEW POSITION')}</h1><span class="sub">INITIAL MEMO · VERSION 1</span></div>${thesisForm(t || '', null, true)}`;
+};
+SCREENS.EDIT = ([t]) => { need(t); return `<div class="title"><h1>${t} — REVISE THESIS</h1><span class="sub">CURRENT v${currentThesis(t)?.version || 0} STAYS ON RECORD; THIS CREATES v${(currentThesis(t)?.version || 0) + 1}</span></div>${thesisForm(t, currentThesis(t), false)}`; };
+
+SCREENS.POS = ([t]) => {
+  need(t);
+  const p = S.positions[t], th = currentThesis(t), rv = reviewsFor(t), ne = nextEarn(t);
+  const ls = latestStatement(), h = ls?.holdings.find(x => x.ticker === t);
+  const H = history();
+  const per = H.map(P => ({ end: P.end, r: P.rows.find(r => r.ticker === t) })).filter(x => x.r);
+  const cumC = per.reduce((s, x) => s + x.r.contrib, 0), cumP = per.reduce((s, x) => s + x.r.pnl, 0);
+  const decs = H.flatMap(P => P.decisions).filter(d => d.ticker === t).reverse();
+  const lm = latestMark(t);
+  const up = th?.target && lm ? th.target / lm.price - 1 : null;
+  return `
+<div class="title"><h1>${t}</h1><span class="w">${esc(p.name || '')}</span><span class="sub">${esc(p.sector || '')} · ${p.status}</span>
+  <span style="margin-left:auto" class="btns">${btn('EDIT THESIS', t + ' EDIT')}${btn('REVIEW', t + ' RVW')}${btn('HISTORY', t + ' THES')}${btn('EARNINGS', t + ' EARN')}${btn('STATUS', t + ' STAT')}</span></div>
+<div class="grid2"><div>
+  ${bar('INVESTMENT MEMO', th ? 'v' + th.version + ' · ' + th.date : '')}
+  ${th ? thesisFields.map(([k, l]) => `<div class="field"><div class="k">${l.split(' — ')[0]}</div><div class="v">${esc(th[k]) || '<span class="muted">—</span>'}</div></div>`).join('') : `<p class="flag">NO THESIS ON FILE. ${btn('WRITE ONE', t + ' EDIT')}</p>`}
+</div><div>
+  ${bar('SNAPSHOT')}
+  <div class="kv">
+    <span class="k">CONVICTION</span><span class="v conv">${conv(th?.conviction)}</span>
+    <span class="k">PRICE TARGET</span><span class="v">${th?.target ? fmt$(th.target, 2) : '—'} ${up != null ? `<span class="${cls(up)}">(${pct(up, 1)} vs last mark)</span>` : ''}</span>
+    <span class="k">HORIZON</span><span class="v">${esc(th?.horizon || '—')}</span>
+    <span class="k">TARGET / ACTUAL WT</span><span class="v">${th?.targetWeight != null ? th.targetWeight + '%' : '—'} / ${h && ls.nav ? (h.qty * h.price / ls.nav * 100).toFixed(1) + '%' : '—'}</span>
+    <span class="k">SHARES · LAST MARK</span><span class="v">${h ? fmtN(h.qty, 0) : '—'} · ${lm ? fmt$(lm.price, 2) + ' <span class="muted">' + lm.date + '</span>' : '—'}</span>
+    <span class="k">CUM. CONTRIBUTION</span><span class="v ${cls(cumC)}">${per.length ? bps(cumC) + ' bps · ' + fmt$(cumP) : '—'}</span>
+    <span class="k">THESIS VERSIONS</span><span class="v">${thesesFor(t).length}</span>
+    <span class="k">NEXT EARNINGS</span><span class="v">${ne ? `<span class="link" data-cmd="${t} EARN">${ne.date} ${ne.time || ''}</span>` : '—'}</span>
+  </div>
+  ${bar('REVIEWS', btn('+', t + ' RVW', 'grn'))}
+  ${rv.length ? rv.slice(0, 6).map(r => `<div class="field"><span class="verdict ${r.verdict}">${r.verdict}</span> <span class="muted">${r.date}</span><div class="v">${esc(r.note)}</div></div>`).join('') : '<p class="muted">NO REVIEWS YET.</p>'}
+  ${bar('CONTRIBUTION BY STATEMENT')}
+  ${per.length ? `<table><tr><th>PERIOD</th><th class="n">P&L</th><th class="n">bps</th><th>ACTIONS</th></tr>${per.slice().reverse().map(x => `<tr data-cmd="PERF ${x.end}"><td>${x.end}</td><td class="n ${cls(x.r.pnl)}">${fmt$(x.r.pnl)}</td><td class="n ${cls(x.r.contrib)}">${bps(x.r.contrib)}</td><td>${x.r.actions.map(act).join('')}</td></tr>`).join('')}</table>` : '<p class="muted">NO STATEMENT DATA YET.</p>'}
+  ${bar('DECISIONS')}
+  ${decs.length ? decTable(decs, true) : '<p class="muted">NO TRADES RECORDED.</p>'}
+</div></div>`;
+};
+
+SCREENS.STAT = ([t]) => {
+  need(t);
+  return `<div class="title"><h1>${t} — STATUS</h1></div><form class="f" data-form="status" data-ticker="${t}">
+  <label>STATUS</label><select name="status">${['ACTIVE', 'WATCH', 'CLOSED'].map(s => `<option ${S.positions[t].status === s ? 'selected' : ''}>${s}</option>`).join('')}</select>
+  <div class="row"><div><label>NAME</label><input name="name" value="${esc(S.positions[t].name || '')}"></div><div><label>SECTOR</label><input name="sector" value="${esc(S.positions[t].sector || '')}"></div></div>
+  <div class="btns"><button class="key grn">SAVE</button>${btn('DELETE POSITION', t + ' STAT DELETE', 'red')}</div></form>`;
+};
+
+function wdiff(a, b) {
+  const A = String(a || '').split(/(\s+)/), B = String(b || '').split(/(\s+)/), n = A.length, m = B.length;
+  if (n * m > 600000) return esc(b);
+  const dp = Array.from({ length: n + 1 }, () => new Int32Array(m + 1));
+  for (let i = n - 1; i >= 0; i--) for (let j = m - 1; j >= 0; j--) dp[i][j] = A[i] === B[j] ? dp[i + 1][j + 1] + 1 : Math.max(dp[i + 1][j], dp[i][j + 1]);
+  let i = 0, j = 0, out = '';
+  while (i < n && j < m) {
+    if (A[i] === B[j]) { out += esc(A[i]); i++; j++; }
+    else if (dp[i + 1][j] >= dp[i][j + 1]) out += '<del>' + esc(A[i++]) + '</del>';
+    else out += '<ins>' + esc(B[j++]) + '</ins>';
+  }
+  while (i < n) out += '<del>' + esc(A[i++]) + '</del>';
+  while (j < m) out += '<ins>' + esc(B[j++]) + '</ins>';
+  return out;
+}
+SCREENS.THES = ([t]) => {
+  need(t);
+  const vs = thesesFor(t);
+  const blocks = vs.slice().reverse().map(v => {
+    const prev = vs.find(x => x.version === v.version - 1);
+    const changes = thesisFields.filter(([k]) => !prev || (prev[k] || '') !== (v[k] || ''));
+    const scal = [['conviction', 'CONVICTION'], ['target', 'TARGET'], ['targetWeight', 'TGT WT %'], ['horizon', 'HORIZON']]
+      .filter(([k]) => prev && prev[k] !== v[k]).map(([k, l]) => `<span class="tag">${l}: ${esc(prev[k] ?? '—')} → <span class="y">${esc(v[k] ?? '—')}</span></span>`).join('');
+    return `<div class="ver"><div><span class="y">v${v.version}</span> <span class="muted">${v.date}</span> — <span class="w">${esc(v.reason)}</span></div>
+      <div style="margin:4px 0">${scal}</div>
+      ${prev ? (changes.length ? changes.map(([k, l]) => `<div class="field"><div class="k">${l.split(' — ')[0]}</div><div class="v">${wdiff(prev[k], v[k])}</div></div>`).join('') : '<div class="muted">NO TEXT CHANGES.</div>')
+        : '<div class="muted">ORIGINAL UNDERWRITING.</div>'}</div>`;
+  }).join('');
+  return `<div class="title"><h1>${t} — THESIS HISTORY</h1><span class="sub">${vs.length} VERSIONS · <ins>ADDED</ins> <del>REMOVED</del></span><span style="margin-left:auto">${btn('REVISE', t + ' EDIT')}</span></div>${blocks || '<p class="muted">NONE.</p>'}`;
+};
+
+SCREENS.RVW = ([t]) => {
+  need(t); const th = currentThesis(t);
+  return `<div class="title"><h1>${t} — THESIS REVIEW</h1><span class="sub">IS THE THESIS STILL TRUE? CHECK IT AGAINST THE KILL CRITERIA.</span></div>
+  ${th ? `<div class="field"><div class="k">KILL CRITERIA (v${th.version})</div><div class="v">${esc(th.kill) || '—'}</div></div>` : ''}
+  <form class="f" data-form="review" data-ticker="${t}">
+  <div class="row"><div><label>VERDICT</label><select name="verdict" autofocus><option>INTACT</option><option>STRENGTHENED</option><option>WEAKENED</option><option>BROKEN</option></select></div>
+  <div><label>CONVICTION NOW (CHANGING IT CREATES A NEW THESIS VERSION)</label><select name="conviction">${[1, 2, 3, 4, 5].map(n => `<option ${th?.conviction === n ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
+  <div><label>DATE</label><input name="date" type="date" value="${today()}"></div></div>
+  <label>WHAT DID YOU LEARN? WHAT CHANGED?</label><textarea name="note" required></textarea>
+  <div class="btns"><button class="key grn">SAVE REVIEW</button>${btn('CANCEL', 'BACK', 'red')}</div></form>`;
+};
+
+SCREENS.JRNL = () => `
+<div class="title"><h1>STRATEGY JOURNAL</h1><span class="sub">MARKET VIEWS, PROCESS NOTES, LESSONS</span></div>
+<form class="f" data-form="journal">
+  <div class="row"><div><label>TITLE</label><input name="title" required></div><div><label>TICKERS (OPTIONAL, SPACE-SEPARATED)</label><input name="tickers" autocapitalize="characters"></div></div>
+  <label>ENTRY</label><textarea name="body" required></textarea>
+  <div class="btns"><button class="key grn">SAVE ENTRY</button></div>
+</form>
+${bar('ENTRIES', S.journal.length + '')}
+${S.journal.slice().sort((a, b) => b.date.localeCompare(a.date)).map(j => `<div class="ver"><span class="muted">${j.date}</span> <span class="y">${esc(j.title)}</span> ${(j.tickers || []).map(t => `<span class="tag link" data-cmd="${esc(t)} POS">${esc(t)}</span>`).join('')}<div class="field"><div class="v">${esc(j.body)}</div></div></div>`).join('') || '<p class="muted">NO ENTRIES.</p>'}`;
+
+SCREENS.EVTS = ([m]) => {
+  const base = /^\d{4}-\d{2}$/.test(m || '') ? m : today().slice(0, 7);
+  const [Y, M] = base.split('-').map(Number);
+  const first = new Date(Y, M - 1, 1), startDow = first.getDay();
+  const prevM = ymd(new Date(Y, M - 2, 1)).slice(0, 7), nextM = ymd(new Date(Y, M, 1)).slice(0, 7);
+  const held = new Set((latestStatement()?.holdings || []).map(h => h.ticker));
+  let cells = '';
+  for (let i = 0; i < 42; i++) {
+    const d = ymd(new Date(Y, M - 1, 1 - startDow + i));
+    const evs = S.events.filter(e => e.date === d);
+    cells += `<div class="d ${d.slice(0, 7) !== base ? 'o' : ''} ${d === today() ? 't' : ''}"><span class="dn">${+d.slice(8)}</span>${evs.map(e => `<span class="ev ${held.has(e.ticker) ? 'held' : ''}" data-cmd="${e.ticker} EARN ${e.id}">${e.ticker} ${e.time || ''}</span>`).join('')}</div>`;
+  }
+  const up = S.events.filter(e => e.date >= today()).sort((a, b) => a.date.localeCompare(b.date)).slice(0, 20);
+  return `<div class="title"><h1>EARNINGS CALENDAR</h1><span class="sub">${first.toLocaleString('en-US', { month: 'long', year: 'numeric' }).toUpperCase()}</span>
+  <span style="margin-left:auto" class="btns">${btn('◀', 'EVTS ' + prevM)}${btn('TODAY', 'EVTS')}${btn('▶', 'EVTS ' + nextM)}</span></div>
+  <div class="cal">${['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'].map(d => `<div class="h">${d}</div>`).join('')}${cells}</div>
+  <p class="muted"><span class="ev held" style="display:inline;background:#7a4a00;color:#fff">&nbsp;HELD&nbsp;</span> <span style="background:#1d3f9e;color:#fff">&nbsp;WATCH&nbsp;</span> · DATES AUTO-UPDATE NIGHTLY ONCE THE DATA FEED IS LIVE</p>
+  <div class="grid2"><div>${bar('UPCOMING')}
+  ${up.length ? `<table><tr><th>DATE</th><th>TKR</th><th>TIME</th><th>PREP</th><th>IN</th></tr>${up.map(e => `<tr data-cmd="${e.ticker} EARN ${e.id}"><td>${e.date}</td><td class="y">${e.ticker}</td><td>${e.time || ''}</td><td>${e.pre?.expect ? '<span class="up">DONE</span>' : '<span class="flag">TODO</span>'}</td><td class="muted">${Math.round(days(today(), e.date))}D</td></tr>`).join('')}</table>` : '<p class="muted">NOTHING SCHEDULED.</p>'}
+  </div><div>${bar('ADD EVENT MANUALLY')}
+  <form class="f" data-form="event"><div class="row"><div><label>TICKER</label><input name="ticker" required autocapitalize="characters"></div><div><label>DATE</label><input name="date" type="date" required></div><div><label>TIME</label><select name="time"><option>BMO</option><option>AMC</option><option></option></select></div></div>
+  <div class="btns"><button class="key grn">ADD</button></div></form></div></div>`;
+};
+
+SCREENS.EARN = ([t, id]) => {
+  need(t);
+  const evs = eventsFor(t);
+  const e = (id && evs.find(x => x.id.toUpperCase() === id)) || nextEarn(t) || evs[evs.length - 1];
+  if (!e) return `<div class="title"><h1>${t} — EARNINGS</h1></div><p class="muted">NO EARNINGS EVENTS FOR ${t}. ADD ONE IN <span class="link" data-cmd="EVTS">EVTS</span>.</p>`;
+  const past = e.date < today(), th = currentThesis(t);
+  return `<div class="title"><h1>${t} — EARNINGS ${e.date} ${e.time || ''}</h1><span class="sub">${past ? 'REPORTED — WRITE THE DEBRIEF' : Math.round(days(today(), e.date)) + ' DAYS OUT — WRITE THE PREP'}</span></div>
+  ${th ? `<div class="field"><div class="k">CURRENT THESIS (v${th.version})</div><div class="v">${esc(th.thesis)}</div></div>` : ''}
+  <form class="f" data-form="earn" data-ticker="${t}" data-id="${e.id}">
+  ${bar('BEFORE THE PRINT')}
+  <label>WHAT I EXPECT / WHAT MATTERS MOST</label><textarea name="expect">${esc(e.pre?.expect || '')}</textarea>
+  <label>WHAT WOULD CHANGE MY MIND</label><textarea name="change">${esc(e.pre?.change || '')}</textarea>
+  ${bar('AFTER THE PRINT')}
+  <label>WHAT ACTUALLY HAPPENED</label><textarea name="what">${esc(e.post?.what || '')}</textarea>
+  <div class="row"><div><label>THESIS IMPACT</label><select name="impact">${['', 'INTACT', 'STRENGTHENED', 'WEAKENED', 'BROKEN'].map(v => `<option ${e.post?.impact === v ? 'selected' : ''}>${v}</option>`).join('')}</select></div>
+  <div><label>ACTION TAKEN</label><input name="action" value="${esc(e.post?.action || '')}" placeholder="E.G. HELD / ADDED 1% / TRIMMED"></div></div>
+  <div class="btns"><button class="key grn">SAVE</button>${btn('DELETE EVENT', t + ' EARN ' + e.id + ' DELETE', 'red')}</div></form>
+  ${evs.length > 1 ? bar('ALL ' + t + ' EVENTS') + evs.slice().reverse().map(x => `<div class="link" data-cmd="${t} EARN ${x.id}">${x.date} ${x.time || ''} ${x.post?.impact ? `<span class="verdict ${x.post.impact}">${x.post.impact}</span>` : ''}</div>`).join('') : ''}`;
+};
+
+SCREENS.PERF = ([d]) => {
+  const H = history();
+  if (!H.length) return `<div class="title"><h1>PERFORMANCE</h1></div><p class="muted">NEEDS AT LEAST ONE STATEMENT WITH OPENING BALANCES, OR TWO STATEMENTS. SEE <span class="link" data-cmd="DATA">DATA</span>.</p>`;
+  if (d) {
+    const P = H.find(p => p.end === d); if (!P) throw new Error('NO PERIOD ENDING ' + d);
+    return `<div class="title"><h1>PERIOD ${P.start} → ${P.end}</h1></div>
+    <div class="stats">${stat('START NAV', fmt$(P.nav0))}${stat('END NAV', fmt$(P.nav1))}${stat('NET FLOWS', fmt$(P.flows))}${stat('RETURN', pct(P.ret), cls(P.ret))}${stat(esc(primaryBench().id), pct(P.bench), cls(P.bench))}${stat('EXCESS', P.bench == null ? '—' : pct(P.ret - P.bench), cls(P.ret - P.bench))}</div>
+    ${bar('CONTRIBUTION BY POSITION')}
+    <div class="scrollx"><table><tr><th>TKR</th><th class="n">WT START</th><th class="n">WT END</th><th class="n">MV START</th><th class="n">BUYS</th><th class="n">SELLS</th><th class="n">INCOME</th><th class="n">MV END</th><th class="n">P&L</th><th class="n">CTR bps</th><th>ACTIONS</th></tr>
+    ${P.rows.map(r => `<tr data-cmd="${r.ticker} POS"><td class="y">${r.ticker}</td><td class="n">${pct(r.w0, 1)}</td><td class="n">${pct(r.w1, 1)}</td><td class="n">${fmt$(r.mv0)}</td><td class="n">${fmt$(r.buys)}</td><td class="n">${fmt$(r.sells)}</td><td class="n">${fmt$(r.income)}</td><td class="n">${fmt$(r.mv1)}</td><td class="n ${cls(r.pnl)}">${fmt$(r.pnl)}</td><td class="n ${cls(r.contrib)}">${bps(r.contrib)}</td><td>${r.actions.map(act).join('')}</td></tr>`).join('')}
+    <tr><td class="muted">CASH/FEES</td><td colspan="7"></td><td class="n ${cls(P.other)}">${fmt$(P.other)}</td><td class="n ${cls(P.otherContrib)}">${bps(P.otherContrib)}</td><td></td></tr>
+    <tr><td class="y">FUND</td><td colspan="7"></td><td class="n ${cls(P.fundPnl)}">${fmt$(P.fundPnl)}</td><td class="n ${cls(P.ret)}">${bps(P.ret)}</td><td></td></tr></table></div>`;
+  }
+  const twr = chain(H.map(p => p.ret)), bt = chain(H.map(p => p.bench));
+  const yrs = Math.max(days(H[0].start, H[H.length - 1].end) / 365.25, 1e-9);
+  const ann = yrs >= 1 ? Math.pow(1 + twr, 1 / yrs) - 1 : null;
+  const all = [...new Set(H.flatMap(p => p.rows.map(r => r.ticker)))];
+  const tot = {}; H.forEach(p => p.rows.forEach(r => tot[r.ticker] = (tot[r.ticker] || 0) + r.contrib));
+  all.sort((a, b) => tot[b] - tot[a]);
+  const cols = H.slice().reverse();
+  return `<div class="title"><h1>PERFORMANCE</h1><span class="sub">TIME-WEIGHTED · MODIFIED DIETZ PER STATEMENT · BENCHMARK: ${esc(primaryBench().name)}</span></div>
+  <div class="stats">${stat('SINCE ' + H[0].start, pct(twr), cls(twr))}${stat(esc(primaryBench().id), pct(bt), cls(bt))}${stat('EXCESS', bt == null ? '—' : pct(twr - bt), cls(twr - bt))}${stat('ANNUALIZED', ann == null ? '<1Y' : pct(ann), cls(ann))}${stat('PERIODS', H.length)}${stat('HIT RATE VS BMK', H.filter(p => p.bench != null).length ? Math.round(H.filter(p => p.bench != null && p.ret > p.bench).length / H.filter(p => p.bench != null).length * 100) + '%' : '—')}</div>
+  ${bar('CONTRIBUTION MATRIX (bps) — EVERY STATEMENT', 'I=INITIATE A=ADD T=TRIM X=EXIT')}
+  <div class="scrollx"><table><tr><th>TKR</th><th class="n">TOTAL</th>${cols.map(p => `<th class="n link" data-cmd="PERF ${p.end}">${p.end.slice(2, 7)}</th>`).join('')}</tr>
+  ${all.map(t => `<tr><td class="y link" data-cmd="${t} POS">${t}</td><td class="n ${cls(tot[t])}"><b>${bps(tot[t])}</b></td>${cols.map(p => { const r = p.rows.find(x => x.ticker === t); return `<td class="cell-c ${r ? cls(r.contrib) : 'muted'}">${r ? bps(r.contrib) + r.actions.map(act).join('') : '·'}</td>`; }).join('')}</tr>`).join('')}
+  <tr><td class="muted">CASH/FEES</td><td class="n">${bps(H.reduce((s, p) => s + p.otherContrib, 0))}</td>${cols.map(p => `<td class="cell-c muted">${bps(p.otherContrib)}</td>`).join('')}</tr>
+  <tr><td class="y">FUND</td><td></td>${cols.map(p => `<td class="cell-c ${cls(p.ret)}"><b>${bps(p.ret)}</b></td>`).join('')}</tr>
+  <tr><td class="muted">${esc(primaryBench().id)}</td><td></td>${cols.map(p => `<td class="cell-c muted">${bps(p.bench)}</td>`).join('')}</tr></table></div>
+  ${bar('PERIODS')}
+  <div class="scrollx"><table><tr><th>PERIOD END</th><th class="n">NAV</th><th class="n">NET FLOWS</th><th class="n">P&L</th><th class="n">RETURN</th><th class="n">BMK</th><th class="n">EXCESS</th><th class="n">CUM</th></tr>
+  ${(() => { let c = 1; return H.map(p => { c *= 1 + p.ret; return { p, c: c - 1 }; }).reverse().map(({ p, c }) => `<tr data-cmd="PERF ${p.end}"><td>${p.end}</td><td class="n">${fmt$(p.nav1)}</td><td class="n">${fmt$(p.flows)}</td><td class="n ${cls(p.fundPnl)}">${fmt$(p.fundPnl)}</td><td class="n ${cls(p.ret)}">${pct(p.ret)}</td><td class="n">${pct(p.bench)}</td><td class="n ${cls(p.bench == null ? null : p.ret - p.bench)}">${p.bench == null ? '—' : pct(p.ret - p.bench)}</td><td class="n ${cls(c)}">${pct(c)}</td></tr>`).join(''); })()}</table></div>
+  <p class="muted">NOTE: MULTI-PERIOD POSITION TOTALS ARE SUMMED PERIOD CONTRIBUTIONS (STANDARD APPROXIMATION); FUND RETURN IS GEOMETRICALLY LINKED.</p>`;
+};
+
+function decTable(ds, compact) {
+  return `<div class="scrollx"><table><tr><th>DATE</th>${compact ? '' : '<th>TKR</th>'}<th>ACTION</th><th class="n">QTY</th><th class="n">PRICE</th><th class="n">NOW</th><th class="n">MOVE</th><th class="n">VS BMK</th><th class="n">$ IMPACT</th><th>WHY</th></tr>
+  ${ds.map(d => { const s = scoreDecision(d); const r = S.rationales[d.id];
+    return `<tr data-cmd="WHY ${d.id}"><td style="white-space:nowrap">${d.date}</td>${compact ? '' : `<td class="y">${d.ticker}</td>`}<td>${act(d.action)} ${d.action}</td><td class="n">${fmtN(d.qty, 0)}</td><td class="n">${fmt$(d.price, 2)}</td><td class="n">${s.pNow != null ? fmt$(s.pNow, 2) : '—'}</td><td class="n">${pct(s.move, 1)}</td><td class="n ${cls(s.rel)}">${pct(s.rel, 1)}</td><td class="n ${cls(s.impact)}">${fmt$(s.impact)}</td><td>${r ? '<span class="up">✓</span> <span class="muted">' + esc(r.text.slice(0, 40)) + (r.text.length > 40 ? '…' : '') + '</span>' : '<span class="flag">UNEXPLAINED</span>'}</td></tr>`; }).join('')}</table></div>`;
+}
+SCREENS.DECS = () => {
+  const ds = history().flatMap(p => p.decisions).sort((a, b) => b.date.localeCompare(a.date));
+  const by = {};
+  for (const d of ds) { const s = scoreDecision(d); const g = by[d.action] ||= { n: 0, scored: 0, good: 0, impact: 0, rel: [], }; g.n++; if (s.pNow != null) { g.scored++; g.good += s.good ? 1 : 0; g.impact += s.impact; if (s.rel != null) g.rel.push(s.rel); } }
+  const unexpl = ds.filter(d => !S.rationales[d.id]).length;
+  return `<div class="title"><h1>DECISION LEDGER</h1><span class="sub">EVERY TRADE, SCORED FROM ITS PRICE TO TODAY'S LAST MARK · TRIM/EXIT SCORE POSITIVE IF THE STOCK FELL AFTERWARD</span></div>
+  <div class="stats">${stat('DECISIONS', ds.length)}${stat('UNEXPLAINED', unexpl, unexpl ? 'dn' : 'up')}</div>
+  ${bar('SCORECARD BY ACTION')}
+  <table><tr><th>ACTION</th><th class="n">COUNT</th><th class="n">HIT RATE</th><th class="n">AVG VS BMK</th><th class="n">$ IMPACT TO DATE</th></tr>
+  ${['INITIATE', 'ADD', 'TRIM', 'EXIT'].map(a => { const g = by[a]; if (!g) return `<tr><td>${act(a)} ${a}</td><td class="n">0</td><td colspan="3"></td></tr>`; const avg = g.rel.length ? g.rel.reduce((s, x) => s + x, 0) / g.rel.length : null;
+    return `<tr><td>${act(a)} ${a}</td><td class="n">${g.n}</td><td class="n">${g.scored ? Math.round(g.good / g.scored * 100) + '%' : '—'}</td><td class="n ${cls(avg)}">${pct(avg, 1)}</td><td class="n ${cls(g.impact)}">${fmt$(g.impact)}</td></tr>`; }).join('')}</table>
+  ${bar('ALL DECISIONS', 'TAP A ROW TO RECORD WHY')}
+  ${ds.length ? decTable(ds, false) : '<p class="muted">NO TRADES YET — IMPORT A STATEMENT IN DATA.</p>'}
+  <p class="muted">$ IMPACT = SHARES × (LAST MARK − TRADE PRICE), SIGN-FLIPPED FOR SELLS. EXITED NAMES ARE SCORED WITH PRICES FROM THE NIGHTLY FEED.</p>`;
+};
+SCREENS.WHY = ([id]) => {
+  const d = history().flatMap(p => p.decisions).find(x => String(x.id).toUpperCase() === id);
+  if (!d) throw new Error('TRADE NOT FOUND');
+  const r = S.rationales[d.id], th = currentThesis(d.ticker);
+  return `<div class="title"><h1>${d.ticker} — ${d.action} ${fmtN(d.qty, 0)} @ ${fmt$(d.price, 2)}</h1><span class="sub">${d.date}</span></div>
+  ${th ? `<div class="field"><div class="k">THESIS AT THE TIME OF RECORDING (v${th.version}, CONVICTION ${th.conviction})</div><div class="v">${esc(th.thesis)}</div></div>` : ''}
+  <form class="f" data-form="why" data-id="${esc(d.id)}"><label>WHY DID YOU MAKE THIS TRADE? (SIZING, VALUATION, THESIS CHANGE, RISK, CASH NEED…)</label><textarea name="text" required autofocus>${esc(r?.text || '')}</textarea>
+  <div class="btns"><button class="key grn">SAVE</button>${btn('CANCEL', 'BACK', 'red')}</div></form>`;
+};
+
+SCREENS.BMK = () => `
+<div class="title"><h1>BENCHMARKS</h1><span class="sub">PRIMARY BENCHMARK DRIVES PERF AND DECISION SCORING</span></div>
+<table><tr><th>ID</th><th>NAME</th><th>MIX (REBALANCED EACH PERIOD)</th><th>DATA</th><th></th></tr>
+${S.benchmarks.map(b => `<tr><td class="y">${esc(b.id)}</td><td>${esc(b.name)}</td><td>${b.mix.map(c => `${esc(c.ticker)} ${(c.weight * 100).toFixed(0)}%`).join(' / ')}</td><td>${b.mix.every(c => S.benchPrices[c.ticker] || S.prices[c.ticker]) ? '<span class="up">OK</span>' : '<span class="flag">NO PRICES</span>'}</td>
+<td>${b.id === S.primaryBench ? '<span class="verdict STRENGTHENED">PRIMARY</span>' : btn('MAKE PRIMARY', 'BMK PRIMARY ' + b.id) + ' ' + btn('DEL', 'BMK DELETE ' + b.id, 'red')}</td></tr>`).join('')}</table>
+${bar('NEW CUSTOM BENCHMARK')}
+<form class="f" data-form="bmk"><div class="row"><div><label>ID (SHORT)</label><input name="id" required placeholder="6040" autocapitalize="characters"></div><div><label>NAME</label><input name="name" required placeholder="60/40 SPY/AGG"></div></div>
+<label>COMPONENTS — TICKER WEIGHT, COMMA SEPARATED</label><input name="mix" required placeholder="SPY 60, AGG 40" autocapitalize="characters">
+<div class="btns"><button class="key grn">ADD BENCHMARK</button></div></form>
+<p class="muted">PRICES FOR BENCHMARK TICKERS ARRIVE VIA THE NIGHTLY DATA FEED (data/prices.json). UNTIL THEN THEY CAN RIDE ALONG IN STATEMENT IMPORTS ("benchPrices").</p>`;
+
+SCREENS.CNST = () => {
+  const ts = tickers().filter(t => S.positions[t].status !== 'CLOSED');
+  const noThesis = ts.filter(t => !currentThesis(t));
+  const stale = ts.filter(t => { const r = lastReview(t); return !r || days(r.date, today()) > 90; });
+  const ds = history().flatMap(p => p.decisions);
+  const unexpl = ds.filter(d => !S.rationales[d.id]);
+  const pastE = S.events.filter(e => e.date < today() && days(e.date, today()) < 365);
+  const noPre = pastE.filter(e => !e.pre?.expect), noPost = pastE.filter(e => !e.post?.what);
+  const drift = ts.map(t => ({ t, n: thesesFor(t).length - 1 })).filter(x => x.n > 0).sort((a, b) => b.n - a.n);
+  // conviction vs outcome
+  const H = history(), byC = {};
+  for (const P of H) for (const r of P.rows) { const th = S.theses.filter(x => x.ticker === r.ticker && x.date <= P.start).sort((a, b) => b.version - a.version)[0] || thesesFor(r.ticker)[0]; if (!th) continue; const g = byC[th.conviction] ||= { c: 0, n: 0 }; g.c += r.contrib; g.n++; }
+  const line = (label, arr, fmtr) => `<tr><td>${label}</td><td class="n ${arr.length ? 'dn' : 'up'}">${arr.length}</td><td>${arr.slice(0, 12).map(fmtr).join(' ')}</td></tr>`;
+  return `<div class="title"><h1>CONSISTENCY SCORECARD</h1><span class="sub">ARE YOU DOING WHAT YOU SAID YOU WOULD?</span></div>
+  ${bar('PROCESS GAPS')}
+  <table><tr><th>CHECK</th><th class="n">#</th><th>ITEMS</th></tr>
+  ${line('OPEN POSITIONS WITHOUT A THESIS', noThesis, t => `<span class="link" data-cmd="${t} EDIT">${t}</span>`)}
+  ${line('NO REVIEW IN 90 DAYS', stale, t => `<span class="link" data-cmd="${t} RVW">${t}</span>`)}
+  ${line('TRADES WITHOUT A RATIONALE', unexpl, d => `<span class="link" data-cmd="WHY ${d.id}">${d.ticker} ${ACT_CODE[d.action]} ${d.date.slice(5)}</span>`)}
+  ${line('EARNINGS WITHOUT PREP (12M)', noPre, e => `<span class="link" data-cmd="${e.ticker} EARN ${e.id}">${e.ticker} ${e.date.slice(5)}</span>`)}
+  ${line('EARNINGS WITHOUT DEBRIEF (12M)', noPost, e => `<span class="link" data-cmd="${e.ticker} EARN ${e.id}">${e.ticker} ${e.date.slice(5)}</span>`)}</table>
+  ${bar('CONVICTION VS. OUTCOME', 'AVG CONTRIBUTION PER POSITION-PERIOD')}
+  <table><tr><th>CONVICTION</th><th class="n">POSITION-PERIODS</th><th class="n">AVG bps</th><th class="n">TOTAL bps</th></tr>
+  ${[5, 4, 3, 2, 1].map(c => byC[c] ? `<tr><td class="conv">${conv(c)}</td><td class="n">${byC[c].n}</td><td class="n ${cls(byC[c].c / byC[c].n)}">${bps(byC[c].c / byC[c].n)}</td><td class="n ${cls(byC[c].c)}">${bps(byC[c].c)}</td></tr>` : '').join('') || '<tr><td colspan="4" class="muted">NEEDS STATEMENT HISTORY.</td></tr>'}</table>
+  ${bar('THESIS DRIFT', 'REVISIONS SINCE UNDERWRITING')}
+  ${drift.length ? drift.map(x => `<span class="tag link" data-cmd="${x.t} THES">${x.t} ×${x.n}</span>`).join(' ') : '<p class="muted">NO REVISIONS YET.</p>'}`;
+};
+
+SCREENS.DATA = () => `
+<div class="title"><h1>DATA</h1><span class="sub">EVERYTHING IS STORED ON THIS iPAD ONLY</span></div>
+${bar('IMPORT STATEMENT', 'JSON PREPARED BY CLAUDE FROM YOUR BAIRD STATEMENTS')}
+<p>UPLOAD BAIRD STATEMENTS TO CLAUDE → RECEIVE A <span class="y">statement-YYYY-MM.json</span> → IMPORT IT HERE. RE-IMPORTING THE SAME PERIOD REPLACES IT.</p>
+<input type="file" id="f-import" accept=".json,application/json" multiple>
+<p class="muted">${S.statements.length} STATEMENTS LOADED${S.statements.length ? ': ' + statementsSorted().map(s => s.periodEnd).join(', ') : ''}</p>
+${bar('BACKUP & RESTORE', 'LAST BACKUP: ' + (S.lastBackup || 'NEVER'))}
+<p>SAVE BACKUPS TO iCLOUD DRIVE (FILES APP). DO THIS AFTER EVERY SESSION OF WRITING.</p>
+<div class="btns">${btn('BACKUP NOW', 'DATA BACKUP', 'grn')} <label class="key sm yel" style="display:inline-block">RESTORE FROM FILE<input type="file" id="f-restore" accept=".json,application/json" style="display:none"></label></div>
+${bar('SETTINGS')}
+<form class="f" data-form="settings"><div class="row"><div><label>FUND NAME</label><input name="name" value="${esc(S.fund.name)}"></div><div><label>INCEPTION</label><input name="inception" type="date" value="${S.fund.inception}"></div></div>
+<div class="btns"><button class="key grn">SAVE</button></div></form>
+${bar('DANGER ZONE')}
+<div class="btns">${btn('ERASE ALL DATA', 'DATA ERASE', 'red')}</div>`;
+
+SCREENS.NAME = (a, raw) => { S.fund.name = raw.replace(/^\s*NAME\s+/i, '').toUpperCase() || S.fund.name; save(); paintHeader(); return SCREENS.PORT(); };
+
+// ---------- actions with side effects (return false = no navigation) ----------
+const _DATA = SCREENS.DATA;
+SCREENS.DATA = ([sub]) => {
+  if (sub === 'BACKUP') { backup(); return false; }
+  if (sub === 'ERASE') {
+    if (confirm('ERASE EVERYTHING ON THIS DEVICE? MAKE A BACKUP FIRST.') && confirm('ARE YOU SURE?')) { S = emptyState(); save(); paintHeader(); status('ALL DATA ERASED'); return SCREENS.PORT(); }
+    return false;
+  }
+  return _DATA();
+};
+const _BMK = SCREENS.BMK;
+SCREENS.BMK = ([sub, id]) => {
+  if (sub === 'PRIMARY' && S.benchmarks.some(b => b.id === id)) { S.primaryBench = id; save(); }
+  if (sub === 'DELETE' && id !== S.primaryBench) { S.benchmarks = S.benchmarks.filter(b => b.id !== id); save(); }
+  return _BMK();
+};
+const _STAT = SCREENS.STAT;
+SCREENS.STAT = ([t, sub]) => {
+  if (sub === 'DELETE') {
+    need(t);
+    if (!confirm('DELETE ' + t + ' AND ALL ITS THESES, REVIEWS AND EVENTS? (STATEMENT DATA IS KEPT)')) return false;
+    delete S.positions[t];
+    S.theses = S.theses.filter(x => x.ticker !== t); S.reviews = S.reviews.filter(x => x.ticker !== t); S.events = S.events.filter(x => x.ticker !== t);
+    save(); status(t + ' DELETED'); return SCREENS.PORT();
+  }
+  return _STAT([t]);
+};
+const _EARN = SCREENS.EARN;
+SCREENS.EARN = ([t, id, sub]) => {
+  if (sub === 'DELETE') { if (!confirm('DELETE THIS EVENT?')) return false; S.events = S.events.filter(e => e.id.toUpperCase() !== id); save(); return SCREENS.EVTS([]); }
+  return _EARN([t, id]);
+};
+SCREENS.DEMO = () => {
+  if (S.statements.length || tickers().length) { status('DEMO ONLY LOADS INTO AN EMPTY FUND (DATA > ERASE FIRST)', true); return false; }
+  S = buildDemo(); save(); paintHeader(); status('DEMO DATA LOADED — FICTIONAL TICKERS. ERASE IT IN DATA WHEN YOU START FOR REAL.');
+  return SCREENS.PORT();
+};
+
+// ---------- forms ----------
+function formData(f) { const o = {}; new FormData(f).forEach((v, k) => o[k] = typeof v === 'string' ? v.trim() : v); return o; }
+const FORMS = {
+  thesis(f, o) {
+    const isNew = f.dataset.new === '1';
+    const t = (isNew ? o.ticker : f.dataset.ticker).toUpperCase().replace(/[^A-Z0-9.\-]/g, '');
+    if (!t) throw new Error('TICKER REQUIRED');
+    if (isNew) { if (S.positions[t]) throw new Error(t + ' EXISTS'); S.positions[t] = { ticker: t, name: o.name, sector: o.sector, status: o.status, created: today() }; }
+    const cur = currentThesis(t);
+    const v = { id: uid(), ticker: t, version: (cur?.version || 0) + 1, date: today(), reason: isNew ? 'INITIAL UNDERWRITING' : o.reason,
+      thesis: o.thesis, variant: o.variant, catalysts: o.catalysts, risks: o.risks, kill: o.kill,
+      target: num(o.target), horizon: o.horizon, conviction: +o.conviction, targetWeight: num(o.targetWeight) };
+    if (cur && ['thesis', 'variant', 'catalysts', 'risks', 'kill', 'target', 'horizon', 'conviction', 'targetWeight'].every(k => (cur[k] ?? '') === (v[k] ?? ''))) throw new Error('NOTHING CHANGED');
+    S.theses.push(v); return t + ' POS';
+  },
+  review(f, o) {
+    const t = f.dataset.ticker, cur = currentThesis(t);
+    S.reviews.push({ id: uid(), ticker: t, date: o.date || today(), verdict: o.verdict, note: o.note });
+    if (cur && +o.conviction !== cur.conviction) S.theses.push({ ...cur, id: uid(), version: cur.version + 1, date: o.date || today(), conviction: +o.conviction, reason: `REVIEW (${o.verdict}): ${o.note.slice(0, 140)}` });
+    return t + ' POS';
+  },
+  journal(f, o) { S.journal.push({ id: uid(), date: today(), title: o.title, body: o.body, tickers: o.tickers.toUpperCase().split(/[\s,]+/).filter(Boolean) }); return 'JRNL'; },
+  event(f, o) {
+    const t = o.ticker.toUpperCase();
+    if (!S.positions[t]) S.positions[t] = { ticker: t, name: '', sector: '', status: 'WATCH', created: today() };
+    S.events.push({ id: uid(), ticker: t, date: o.date, time: o.time, type: 'EARN', source: 'manual', pre: {}, post: {} });
+    return 'EVTS ' + o.date.slice(0, 7);
+  },
+  earn(f, o) { const e = S.events.find(x => x.id === f.dataset.id); e.pre = { expect: o.expect, change: o.change }; e.post = { what: o.what, impact: o.impact, action: o.action };
+    if (o.impact && e.date <= today() && !S.reviews.some(r => r.source === e.id)) S.reviews.push({ id: uid(), ticker: e.ticker, date: today(), verdict: o.impact, note: 'EARNINGS ' + e.date + ': ' + o.what, source: e.id });
+    return current; },
+  why(f, o) { S.rationales[f.dataset.id] = { text: o.text, date: today() }; return 'BACK'; },
+  status(f, o) { Object.assign(S.positions[f.dataset.ticker], o); return f.dataset.ticker + ' POS'; },
+  bmk(f, o) {
+    const mix = o.mix.toUpperCase().split(',').map(s => s.trim().split(/\s+/)).filter(x => x[0]).map(([tk, w]) => ({ ticker: tk, weight: num(w) ?? 1 }));
+    const sum = mix.reduce((s, c) => s + c.weight, 0); if (!sum) throw new Error('BAD WEIGHTS');
+    mix.forEach(c => c.weight /= sum);
+    const id = o.id.toUpperCase().replace(/\s+/g, '');
+    S.benchmarks = S.benchmarks.filter(b => b.id !== id).concat({ id, name: o.name, mix }); return 'BMK';
+  },
+  settings(f, o) { S.fund.name = o.name.toUpperCase(); S.fund.inception = o.inception; paintHeader(); return 'DATA'; },
+};
+
+// ---------- import / backup ----------
+function importStatement(j) {
+  const list = Array.isArray(j) ? j : j.statements ? j.statements : [j];
+  let n = 0;
+  for (const s of list) {
+    if (!s.periodEnd || !Array.isArray(s.holdings) || s.nav == null) throw new Error('INVALID STATEMENT: NEEDS periodEnd, nav, holdings[]');
+    s.transactions = (s.transactions || []).map((t, i) => ({ ...t, id: t.id || `${s.periodEnd}-${i}-${t.ticker || t.type}` }));
+    if (s.cash == null) s.cash = s.nav - s.holdings.reduce((a, h) => a + h.qty * h.price, 0);
+    for (const k of ['benchPrices', 'prices']) if (s[k]) { for (const [t, ser] of Object.entries(s[k])) S[k][t] = Object.assign(S[k][t] || {}, ser); delete s[k]; }
+    S.statements = S.statements.filter(x => x.periodEnd !== s.periodEnd).concat(s); n++;
+    for (const h of s.holdings) if (!S.positions[h.ticker]) S.positions[h.ticker] = { ticker: h.ticker, name: h.name || '', sector: '', status: 'ACTIVE', created: today() };
+  }
+  // positions not in the latest statement but held before -> CLOSED
+  const ls = latestStatement(), heldNow = new Set(ls.holdings.map(h => h.ticker));
+  const everHeld = new Set(S.statements.flatMap(s => s.holdings.map(h => h.ticker)));
+  for (const t of everHeld) if (!heldNow.has(t) && S.positions[t]?.status === 'ACTIVE') S.positions[t].status = 'CLOSED';
+  for (const t of heldNow) if (S.positions[t].status !== 'ACTIVE') S.positions[t].status = 'ACTIVE';
+  return n;
+}
+function download(name, text) {
+  const blob = new Blob([text], { type: 'application/json' });
+  const file = new File([blob], name, { type: 'application/json' });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) return navigator.share({ files: [file], title: name }).catch(() => {});
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000);
+}
+async function backup() {
+  S.lastBackup = today(); await save();
+  await download(`fund-terminal-backup-${today()}.json`, JSON.stringify(S, null, 1));
+  status('BACKUP CREATED — SAVE IT TO iCLOUD DRIVE'); refresh();
+}
+async function readFile(file) { return JSON.parse(await file.text()); }
+
+// ---------- demo data (fictional) ----------
+function buildDemo() {
+  const D = emptyState(); D.fund = { name: 'DEMO CAPITAL', inception: '2026-07-31' };
+  const dates = ['2026-07-31', '2026-08-31', '2026-09-30', '2026-10-31', '2026-11-30'];
+  const px = { ACME: [50, 52, 55, 53, 58], NOVA: [120, 128, 118, 131, 140], GLBX: [30, 29, 27, 28, 26], TIDE: [80, 82, 85, 84, 88] };
+  const names = { ACME: 'ACME INDUSTRIAL (DEMO)', NOVA: 'NOVA SOFTWARE (DEMO)', GLBX: 'GLOBEX LOGISTICS (DEMO)', TIDE: 'TIDEWATER FOODS (DEMO)' };
+  const txs = [[1, '2026-08-12', 'TIDE', 'BUY', 100], [2, '2026-09-01', null, 'DEP', 10000], [2, '2026-09-15', 'NOVA', 'BUY', 40], [2, '2026-09-20', 'GLBX', 'SELL', 200],
+    [3, '2026-10-10', 'GLBX', 'SELL', 300], [3, '2026-10-15', 'ACME', 'DIV', 150], [3, '2026-10-20', 'ACME', 'BUY', 100], [4, '2026-11-05', 'TIDE', 'SELL', 50]];
+  let hold = { ACME: 200, NOVA: 60, GLBX: 500 }, cash = 20000;
+  const navOf = i => cash + Object.entries(hold).reduce((s, [t, q]) => s + q * px[t][i], 0);
+  const holdings = i => Object.entries(hold).filter(([, q]) => q > 0).map(([t, q]) => ({ ticker: t, name: names[t], qty: q, price: px[t][i] }));
+  const opening = { nav: navOf(0), holdings: holdings(0) };
+  for (let i = 1; i < 5; i++) {
+    const tr = [];
+    for (const [p, d, t, ty, q] of txs.filter(x => x[0] === i)) {
+      if (ty === 'DEP') { cash += q; tr.push({ date: d, type: 'DEP', amount: q }); continue; }
+      if (ty === 'DIV') { cash += q; tr.push({ date: d, type: 'DIV', ticker: t, amount: q }); continue; }
+      const price = +((px[t][i - 1] + px[t][i]) / 2).toFixed(2), amt = price * q;
+      if (ty === 'BUY') { cash -= amt; hold[t] = (hold[t] || 0) + q; } else { cash += amt; hold[t] -= q; }
+      tr.push({ date: d, type: ty, ticker: t, qty: q, price, amount: ty === 'BUY' ? -amt : amt });
+    }
+    D.statements.push({ source: 'DEMO', periodStart: addDays(dates[i - 1], 1), periodEnd: dates[i], nav: +navOf(i).toFixed(2), cash: +cash.toFixed(2), holdings: holdings(i), transactions: tr, opening: i === 1 ? opening : undefined });
+  }
+  D.statements.forEach(s => s.transactions.forEach((t, i) => t.id = `${s.periodEnd}-${i}-${t.ticker || t.type}`));
+  const bp = { SPY: [560, 572, 580, 571, 590], AGG: [98, 99, 100, 99.5, 100.5], QQQ: [480, 495, 505, 490, 515] };
+  for (const [t, a] of Object.entries(bp)) D.benchPrices[t] = Object.fromEntries(dates.map((d, i) => [d, a[i]]));
+  for (const [t, a] of Object.entries(px)) D.prices[t] = Object.fromEntries(dates.map((d, i) => [d, a[i]]));
+  D.benchmarks.push({ id: '6040', name: '60/40 SPY/AGG', mix: [{ ticker: 'SPY', weight: .6 }, { ticker: 'AGG', weight: .4 }] });
+  for (const t of Object.keys(px)) D.positions[t] = { ticker: t, name: names[t], sector: { ACME: 'INDUSTRIALS', NOVA: 'SOFTWARE', GLBX: 'TRANSPORTS', TIDE: 'STAPLES' }[t], status: t === 'GLBX' ? 'CLOSED' : 'ACTIVE', created: '2026-07-31' };
+  D.positions.ORBT = { ticker: 'ORBT', name: 'ORBITAL SYSTEMS (DEMO)', sector: 'AEROSPACE', status: 'WATCH', created: '2026-11-02' };
+  const T = (ticker, version, date, reason, f) => D.theses.push({ id: uid(), ticker, version, date, reason, ...f });
+  T('ACME', 1, '2026-07-31', 'INITIAL UNDERWRITING', { thesis: 'Margin expansion from plant consolidation is not in consensus. Two closures complete by mid-2027 take ~250bps out of COGS.', variant: 'Street models flat margins; treats restructuring as one-off noise.', catalysts: 'Q3 print (Oct) – first plant closed. Investor day Mar 2027.', risks: 'Cyclical volume decline masks savings. Execution slips.', kill: 'Gross margin fails to expand by Q2 2027 or second closure is delayed > 2 quarters.', target: 70, horizon: '18 MONTHS', conviction: 4, targetWeight: 8 });
+  T('ACME', 2, '2026-10-20', 'Q3 confirmed first closure on time; savings tracking ahead. Raising target and size.', { thesis: 'Margin expansion from plant consolidation is not in consensus. Two closures complete by mid-2027 take ~300bps out of COGS — savings tracking ahead of plan.', variant: 'Street models flat margins; treats restructuring as one-off noise.', catalysts: 'Second closure (Q1 2027). Investor day Mar 2027.', risks: 'Cyclical volume decline masks savings. Execution slips.', kill: 'Gross margin fails to expand by Q2 2027 or second closure is delayed > 2 quarters.', target: 76, horizon: '18 MONTHS', conviction: 5, targetWeight: 12 });
+  T('NOVA', 1, '2026-07-31', 'INITIAL UNDERWRITING', { thesis: 'Platform consolidation winner; net revenue retention re-accelerating as customers cut point tools.', variant: 'Market fears AI disintermediation; we think it deepens the moat via workflow data.', catalysts: 'Pricing change Jan 2027; usage-based SKU.', risks: 'Seat compression; competitive bundling.', kill: 'NRR below 110% for two quarters.', target: 165, horizon: '2 YEARS', conviction: 4, targetWeight: 10 });
+  T('GLBX', 1, '2026-07-31', 'INITIAL UNDERWRITING', { thesis: 'Freight cycle bottoming; operating leverage on recovery.', variant: 'Consensus expects a longer trough.', catalysts: 'Contract repricing season.', risks: 'Trough extends; spot rates fall further.', kill: 'Contract rates down again in fall repricing.', target: 40, horizon: '12 MONTHS', conviction: 3, targetWeight: 6 });
+  T('GLBX', 2, '2026-09-20', 'Spot rates still falling; trimming while I wait for repricing data.', { thesis: 'Freight cycle bottoming; operating leverage on recovery — but timing is less clear than I assumed.', variant: 'Consensus expects a longer trough.', catalysts: 'Contract repricing season.', risks: 'Trough extends; spot rates fall further.', kill: 'Contract rates down again in fall repricing.', target: 36, horizon: '12 MONTHS', conviction: 2, targetWeight: 3 });
+  T('TIDE', 1, '2026-08-12', 'INITIAL UNDERWRITING', { thesis: 'Defensive compounder bought at a discount after a guidance cut that was mostly FX.', variant: 'Organic growth intact ex-FX.', catalysts: 'FX lapping in 2027.', risks: 'Private label share gains.', kill: 'Organic volume negative two quarters.', target: 98, horizon: '12-18 MONTHS', conviction: 3, targetWeight: 6 });
+  T('ORBT', 1, '2026-11-02', 'INITIAL UNDERWRITING', { thesis: 'Watchlist: launch cadence could inflect unit economics. Waiting for a better price.', variant: '', catalysts: 'Q4 launches.', risks: 'Dilution.', kill: '', target: null, horizon: '', conviction: 2, targetWeight: 0 });
+  D.reviews.push({ id: uid(), ticker: 'GLBX', date: '2026-10-10', verdict: 'BROKEN', note: 'Fall repricing came in down 4%. Kill criterion hit — exited remaining position.' });
+  D.reviews.push({ id: uid(), ticker: 'ACME', date: '2026-10-20', verdict: 'STRENGTHENED', note: 'Closure on schedule, savings run-rate ahead. Added.' });
+  D.reviews.push({ id: uid(), ticker: 'NOVA', date: '2026-08-20', verdict: 'INTACT', note: 'NRR 114%, stable. Nothing new.' });
+  D.journal.push({ id: uid(), date: '2026-09-01', title: 'Q4 POSITIONING', body: 'Adding capital. Want to concentrate in highest-conviction names rather than diversify into new ideas. Rule: no new position without a written kill criterion.', tickers: ['ACME', 'NOVA'] });
+  const E = (ticker, date, time, pre = {}, post = {}) => D.events.push({ id: uid(), ticker, date, time, type: 'EARN', source: 'manual', pre, post });
+  E('ACME', '2026-10-20', 'BMO', { expect: 'First closure complete; GM +80bps y/y.', change: 'Closure delayed or GM flat.' }, { what: 'GM +110bps, closure done.', impact: 'STRENGTHENED', action: 'ADDED 100 SH' });
+  E('GLBX', '2026-10-08', 'AMC', { expect: 'Contract repricing flat to up.', change: 'Repricing negative.' }, { what: 'Repricing -4%.', impact: 'BROKEN', action: 'EXITED' });
+  const t0 = today();
+  E('NOVA', addDays(t0, 9), 'AMC'); E('TIDE', addDays(t0, 23), 'BMO', { expect: 'FX headwind narrows; organic +3%.', change: 'Volume negative.' }); E('ACME', addDays(t0, 37), 'BMO'); E('ORBT', addDays(t0, 44), 'AMC');
+  D.rationales[D.statements[2].transactions.find(t => t.ticker === 'GLBX').id] = { text: 'Kill criterion hit on repricing. Exit.', date: '2026-10-10' };
+  D.rationales[D.statements[1].transactions.find(t => t.ticker === 'NOVA').id] = { text: 'New capital deployed to top conviction; NOVA under target weight.', date: '2026-09-15' };
+  return D;
+}
+
+// ---------- chrome ----------
+function paintHeader() {
+  $('#fundname').textContent = S.fund.name;
+  const ls = latestStatement();
+  const up = S.events.filter(e => e.date >= today()).sort((a, b) => a.date.localeCompare(b.date)).slice(0, 5);
+  $('#ticker-tape').textContent = (ls ? `NAV ${fmt$(ls.nav)} @ ${ls.periodEnd}   ` : '') + (up.length ? 'NEXT EARNINGS: ' + up.map(e => `${e.ticker} ${e.date.slice(5)}`).join(' · ') : '');
+}
+function tick() { const d = new Date(); $('#clock').textContent = d.toLocaleDateString('en-US', { month: '2-digit', day: '2-digit', year: '2-digit' }) + ' ' + d.toTimeString().slice(0, 8); }
+
+// ---------- wiring ----------
+document.addEventListener('click', e => {
+  const el = e.target.closest('[data-cmd]'); if (!el) return;
+  if (el.tagName === 'BUTTON' && el.closest('form') && el.type === 'submit') return;
+  e.preventDefault(); go(el.dataset.cmd);
+});
+document.addEventListener('submit', async e => {
+  e.preventDefault();
+  const f = e.target;
+  if (f.id === 'cmdbar') return go($('#cmd').value);
+  const h = FORMS[f.dataset.form]; if (!h) return;
+  try { const next = h(f, formData(f)); await save(); paintHeader(); status('SAVED'); go(next); status('SAVED'); }
+  catch (err) { status(err.message, true); }
+});
+document.addEventListener('change', async e => {
+  if (e.target.id === 'f-import') {
+    try { let n = 0; for (const file of e.target.files) n += importStatement(await readFile(file)); await save(); paintHeader(); go('PERF'); status(n + ' STATEMENT(S) IMPORTED — CHECK DECS FOR TRADES THAT NEED A RATIONALE'); }
+    catch (err) { status('IMPORT FAILED: ' + err.message, true); }
+  }
+  if (e.target.id === 'f-restore') {
+    try { const j = await readFile(e.target.files[0]); if (!j.schema || !j.positions) throw new Error('NOT A FUND TERMINAL BACKUP');
+      if (!confirm('REPLACE ALL CURRENT DATA WITH THIS BACKUP?')) return; S = Object.assign(emptyState(), j); await save(); paintHeader(); go('PORT'); status('RESTORED'); }
+    catch (err) { status('RESTORE FAILED: ' + err.message, true); }
+  }
+});
+document.addEventListener('keydown', e => { if (e.key === 'Escape') go('BACK'); });
+
+(async function init() {
+  try { const st = await DB.get('state'); if (st) S = Object.assign(emptyState(), st); } catch (e) { status('STORAGE UNAVAILABLE: ' + e.message, true); }
+  if (navigator.storage?.persist) navigator.storage.persist();
+  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
+  paintHeader(); tick(); setInterval(tick, 1000);
+  go(location.hash ? decodeURIComponent(location.hash.slice(1)) : 'PORT');
+  await pullFeeds(); paintHeader();
+  if (S.lastBackup && days(S.lastBackup, today()) > 14 && tickers().length) status('REMINDER: LAST BACKUP WAS ' + S.lastBackup + ' — DATA > BACKUP NOW');
+})();
