@@ -15,7 +15,8 @@ One file = one performance period. Re-importing a file with the same `periodEnd`
     "holdings": [{ "ticker": "AAPL", "qty": 100, "price": 225.10 }]
   },
   "holdings": [
-    { "ticker": "AAPL", "name": "Apple Inc", "qty": 120, "price": 231.40 }
+    { "ticker": "AAPL", "name": "Apple Inc", "qty": 120, "price": 231.40, "type": "EQUITY" },
+    { "ticker": "VOO",  "name": "Vanguard S&P 500 ETF", "qty": 20, "price": 540.00, "type": "ETF" }
   ],
   "transactions": [
     { "date": "2026-11-05", "type": "BUY",  "ticker": "AAPL", "qty": 20, "price": 228.00, "amount": -4560.00 },
@@ -31,6 +32,8 @@ One file = one performance period. Re-importing a file with the same `periodEnd`
 ```
 
 Rules
+- `type` is EQUITY, ETF, FUND, BOND or MMF. New ETF/FUND/BOND/MMF holdings start as PASSIVE coverage; new stocks start as UNCOVERED.
+- Baird's cash sweep / money market is reported as `cash`, not as a holding.
 - **Privacy:** the file contains no name, address or full account number. The app discards any field not shown here on import.
 - `amount` is the cash effect on the account (buys negative, sells positive), net of commissions.
 - `price` on holdings is the statement's month-end mark.
