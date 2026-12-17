@@ -102,3 +102,8 @@ pre.help{color:var(--white);white-space:pre-wrap;line-height:1.45}
 
 /* privacy veil when the app is backgrounded (locked mode) */
 .veil #main,.veil #ticker-tape,.veil #status{visibility:hidden}
+
+/* catalysts on the calendar */
+.cal .ev.cat{background:#3d1f5c;color:#e6d4ff}
+.cal .ev.cat.od{background:#7a1010;color:#fff}
+.ev.cat{background:#3d1f5c;color:#e6d4ff}

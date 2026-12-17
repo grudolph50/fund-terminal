@@ -21,7 +21,7 @@ const cls = v => v == null || !isFinite(v) || Math.abs(v) < 1e-12 ? '' : v > 0 ?
 const conv = n => n ? '■'.repeat(n) + '□'.repeat(5 - n) : '—';
 const SHORT = { INTACT: 'INTACT', STRENGTHENED: 'STRONG', WEAKENED: 'WEAK', BROKEN: 'BROKEN' };
 const ACT_CODE = { INITIATE: 'I', ADD: 'A', TRIM: 'T', EXIT: 'X' };
-const FUNCS = ['HELP', 'PORT', 'POS', 'NEW', 'EDIT', 'THES', 'RVW', 'JRNL', 'EVTS', 'EARN', 'PERF', 'DECS', 'WHY', 'BMK', 'CNST', 'DATA', 'BACK', 'NAME', 'DEMO', 'STAT', 'LOCK', 'QUICK', 'TRIAGE', 'SYNC'];
+const FUNCS = ['HELP', 'PORT', 'POS', 'NEW', 'EDIT', 'THES', 'RVW', 'JRNL', 'EVTS', 'EARN', 'PERF', 'DECS', 'WHY', 'BMK', 'CNST', 'DATA', 'BACK', 'NAME', 'DEMO', 'STAT', 'LOCK', 'QUICK', 'TRIAGE', 'SYNC', 'CAT', 'CATS'];
 
 // ---------- storage ----------
 const DB = {
@@ -47,6 +47,7 @@ const emptyState = () => ({
   theses: [],             // append-only versions {id,ticker,version,date,reason,thesis,variant,catalysts,risks,kill,target,horizon,conviction,targetWeight}
   reviews: [],            // {id,ticker,date,verdict,note}
   journal: [],            // {id,date,title,body,tickers:[]}
+  catalysts: [],          // {id,ticker,title,detail,expected,precision:DAY|MONTH|QUARTER,status:PENDING|HIT|MISSED|DROPPED,slips,created,resolved,outcome,history:[]}
   events: [],             // {id,ticker,date,time,type:'EARN',source,pre:{expect,change},post:{what,action,impact}}
   statements: [],         // see STATEMENT_FORMAT.md
   rationales: {},         // txnId -> {text,date}
@@ -112,7 +113,7 @@ const isEmptyState = x => !Object.keys(x.positions || {}).length && !(x.statemen
 function mergeStates(L, R) {
   const M = JSON.parse(JSON.stringify(L));
   const union = (a = [], b = [], key = 'id') => { const m = new Map(a.map(x => [x[key], x])); for (const x of b) if (!m.has(x[key])) m.set(x[key], x); return [...m.values()]; };
-  for (const k of ['theses', 'reviews', 'journal', 'events', 'benchmarks']) M[k] = union(L[k], R[k]);
+  for (const k of ['theses', 'reviews', 'journal', 'events', 'benchmarks', 'catalysts']) M[k] = union(L[k], R[k]);
   M.statements = union(L.statements, R.statements, 'periodEnd');
   M.positions = { ...(R.positions || {}), ...(L.positions || {}) };
   M.rationales = { ...(R.rationales || {}), ...(L.rationales || {}) };
@@ -464,8 +465,10 @@ POSITIONS
   XYZ RVW              Thesis review: INTACT / STRENGTHENED / WEAKENED / BROKEN
 
 NOTES & CALENDAR
+  CATS                 Catalyst tracker: overdue, upcoming, hit rate, slips
+  XYZ CAT              Dated catalyst checklist for one position
   JRNL                 Strategy journal
-  EVTS                 Earnings calendar     EVTS 2027-01  jumps to a month
+  EVTS                 Calendar: earnings + catalysts     EVTS 2027-01  jumps to a month
   XYZ EARN             Earnings prep (before) and debrief (after)
   WHY <id>             Write the rationale for a trade
 
@@ -492,7 +495,7 @@ SCREENS.PORT = () => {
     const aw = h && ls.nav ? (h.qty * h.price) / ls.nav : null;
     const stale = !rv || days(rv.date, today()) > 90;
     return `<tr data-cmd="${t} POS">
-      <td class="y">${t}</td><td>${esc(p.name || '')}</td><td class="muted">${p.status}</td>
+      <td class="y">${t}${S.catalysts.some(c => c.ticker === t && isOverdue(c)) ? ' <span class="flag" title="CATALYST OVERDUE">!</span>' : ''}</td><td>${esc(p.name || '')}</td><td class="muted">${p.status}</td>
       <td class="conv">${conv(th?.conviction)}</td>
       <td class="n">${th?.targetWeight != null ? th.targetWeight.toFixed(1) + '%' : '—'}</td>
       <td class="n">${aw != null ? (aw * 100).toFixed(1) + '%' : '—'}</td>
@@ -508,6 +511,8 @@ SCREENS.PORT = () => {
   ${stat('LAST PERIOD', lastP ? pct(lastP.ret) : '—', cls(lastP?.ret))}
   ${stat('YTD', H.length ? pct(ytd) : '—', cls(ytd))}
   ${stat('YTD ' + esc(primaryBench()?.id || 'BMK'), ytdB != null && H.length ? pct(ytdB) : '—', cls(ytdB))}
+  ${(() => { const n = S.catalysts.filter(isOverdue).length, nx = S.catalysts.filter(c => c.status === 'PENDING' && !isOverdue(c)).sort((a, b) => a.expected.localeCompare(b.expected))[0];
+    return stat('<span class="link" data-cmd="CATS">CATALYSTS</span>', n ? `<span class="dn link" data-cmd="CATS">${n} OVERDUE</span>` : nx ? `<span class="link" data-cmd="CAT ${nx.id}">${nx.ticker} ${whenLabel(nx)}</span>` : '—'); })()}
   ${stat('ACTIVE / WATCH', ts.filter(t => S.positions[t].status === 'ACTIVE').length + ' / ' + ts.filter(t => S.positions[t].status === 'WATCH').length)}
   ${stat('CASH', ls ? fmt$(ls.cash) : '—')}
 </div>
@@ -520,7 +525,7 @@ ${ts.length ? `<div class="scrollx"><table><tr><th>TKR</th><th>NAME</th><th>STAT
 const thesisFields = [
   ['thesis', 'THESIS — WHY DO WE OWN IT?', 'textarea'],
   ['variant', 'VARIANT VIEW — WHERE IS THE MARKET WRONG?', 'textarea'],
-  ['catalysts', 'CATALYSTS & TIMELINE', 'textarea'],
+  ['catalysts', 'CATALYSTS — NARRATIVE (TRACK DATED ITEMS IN THE CATALYST CHECKLIST)', 'textarea'],
   ['risks', 'KEY RISKS', 'textarea'],
   ['kill', 'KILL CRITERIA — WHAT PROVES ME WRONG?', 'textarea'],
 ];
@@ -580,6 +585,8 @@ SCREENS.POS = ([t]) => {
     <span class="k">THESIS VERSIONS</span><span class="v">${thesesFor(t).length}</span>
     <span class="k">NEXT EARNINGS</span><span class="v">${ne ? `<span class="link" data-cmd="${t} EARN">${ne.date} ${ne.time || ''}</span>` : '—'}</span>
   </div>
+  ${bar('CATALYST CHECKLIST', btn('+', t + ' CAT', 'grn'))}
+  ${catsFor(t).length ? catTable(catsFor(t).slice(0, 8), false) : `<p class="muted">NO DATED CATALYSTS. <span class="link" data-cmd="${t} CAT">ADD ONE</span></p>`}
   ${bar('REVIEWS', btn('+', t + ' RVW', 'grn'))}
   ${rv.length ? rv.slice(0, 6).map(r => `<div class="field"><span class="verdict ${r.verdict}">${r.verdict}</span> <span class="muted">${r.date}</span><div class="v">${esc(r.note)}</div></div>`).join('') : '<p class="muted">NO REVIEWS YET.</p>'}
   ${bar('CONTRIBUTION BY STATEMENT')}
@@ -589,6 +596,84 @@ SCREENS.POS = ([t]) => {
 </div></div>`;
 };
 
+// ---------- catalysts: dated checklist ----------
+const CAT_ICON = { PENDING: '☐', HIT: '✓', MISSED: '✗', DROPPED: '–' };
+const CAT_CLS = { PENDING: 'w', HIT: 'up', MISSED: 'dn', DROPPED: 'muted' };
+const isOverdue = c => c.status === 'PENDING' && c.expected < today();
+const catsFor = t => S.catalysts.filter(c => c.ticker === t).sort((a, b) => (a.status === 'PENDING' ? 0 : 1) - (b.status === 'PENDING' ? 0 : 1) || (a.status === 'PENDING' ? a.expected.localeCompare(b.expected) : (b.resolved || '').localeCompare(a.resolved || '')));
+// MONTH/QUARTER precision store the LAST day of the period, so nothing is "overdue" until the window has fully passed
+function periodEnd(d, precision) {
+  const y = +d.slice(0, 4), m = +d.slice(5, 7);
+  if (precision === 'MONTH') return ymd(new Date(y, m, 0));
+  if (precision === 'QUARTER') return ymd(new Date(y, Math.ceil(m / 3) * 3, 0));
+  return d;
+}
+function whenLabel(c) {
+  const d = c.expected;
+  if (c.precision === 'QUARTER') return 'Q' + Math.ceil(+d.slice(5, 7) / 3) + ' ' + d.slice(0, 4);
+  if (c.precision === 'MONTH') return new Date(d + 'T12:00:00').toLocaleString('en-US', { month: 'short', year: 'numeric' }).toUpperCase();
+  return d;
+}
+function catTable(cs, showT) {
+  if (!cs.length) return '<p class="muted">NO CATALYSTS.</p>';
+  return `<div class="scrollx"><table><tr><th></th>${showT ? '<th>TKR</th>' : ''}<th>CATALYST</th><th>EXPECTED</th><th>SLIPS</th><th>OUTCOME</th></tr>${cs.map(c => {
+    const od = isOverdue(c), dd = Math.round(days(today(), c.expected));
+    return `<tr data-cmd="CAT ${c.id}"><td class="${CAT_CLS[c.status]}" style="font-size:16px">${CAT_ICON[c.status]}</td>${showT ? `<td class="y">${c.ticker}</td>` : ''}<td class="${c.status === 'DROPPED' ? 'muted' : ''}">${esc(c.title)}</td>
+      <td style="white-space:nowrap">${whenLabel(c)} ${c.status === 'PENDING' ? (od ? '<span class="flag">OVERDUE</span>' : `<span class="muted">${dd}D</span>`) : ''}</td>
+      <td>${c.slips ? `<span class="${c.slips > 1 ? 'flag' : 'y'}">↻${c.slips}</span>` : ''}</td>
+      <td class="muted">${c.status !== 'PENDING' ? `<span class="${CAT_CLS[c.status]}">${c.status}</span> ${c.resolved || ''} ${esc((c.outcome || '').slice(0, 50))}` : ''}</td></tr>`; }).join('')}</table></div>`;
+}
+function catForm(t) {
+  return `<form class="f" data-form="catadd" data-ticker="${t || ''}">
+  <div class="row">${t ? '' : '<div><label>TICKER</label><input name="ticker" required autocapitalize="characters"></div>'}
+  <div style="grid-column:span 2"><label>CATALYST — WHAT SHOULD HAPPEN</label><input name="title" required placeholder="E.G. SECOND PLANT CLOSURE COMPLETED"></div>
+  <div><label>EXPECTED BY</label><input name="date" type="date" required></div>
+  <div><label>PRECISION</label><select name="precision"><option value="DAY">EXACT DAY</option><option value="MONTH">THAT MONTH</option><option value="QUARTER" selected>THAT QUARTER</option></select></div></div>
+  <label>WHY IT MATTERS / WHAT IT PROVES (OPTIONAL)</label><input name="detail">
+  <div class="btns"><button class="key grn">ADD CATALYST</button></div></form>`;
+}
+SCREENS.CAT = ([a, sub]) => {
+  const c = S.catalysts.find(x => x.id.toUpperCase() === a);
+  if (!c) {   // "XYZ CAT" -> that position's checklist
+    need(a);
+    return `<div class="title"><h1>${a} — CATALYSTS</h1><span class="sub">DATED CHECKLIST · TAP AN ITEM TO MARK HIT / MISSED / DELAYED</span><span style="margin-left:auto">${btn('POSITION', a + ' POS')}</span></div>
+    ${catTable(catsFor(a), false)}${bar('ADD CATALYST')}${catForm(a)}`;
+  }
+  if (sub === 'DELETE') { if (!confirm('DELETE THIS CATALYST AND ITS HISTORY?')) return false; S.catalysts = S.catalysts.filter(x => x !== c); save(); return SCREENS.CAT([c.ticker]); }
+  if (sub === 'REOPEN') { c.history.push({ date: today(), action: 'REOPENED', from: c.status }); c.status = 'PENDING'; c.resolved = null; save(); }
+  return `<div class="title"><h1>${c.ticker} — ${esc(c.title)}</h1><span class="sub ${CAT_CLS[c.status]}">${CAT_ICON[c.status]} ${c.status} · EXPECTED ${whenLabel(c)}${c.slips ? ' · SLIPPED ' + c.slips + '×' : ''}${isOverdue(c) ? ' · <span class="flag">OVERDUE</span>' : ''}</span></div>
+  ${c.detail ? `<div class="field"><div class="k">WHY IT MATTERS</div><div class="v">${esc(c.detail)}</div></div>` : ''}
+  ${c.status === 'PENDING' ? `
+  ${bar('RESOLVE')}
+  <form class="f" data-form="catresolve" data-id="${c.id}"><div class="row">
+    <div><label>RESULT</label><select name="status"><option value="HIT">✓ HIT — HAPPENED AS EXPECTED</option><option value="MISSED">✗ MISSED — DIDN'T HAPPEN / WENT AGAINST ME</option><option value="DROPPED">– DROPPED — NO LONGER RELEVANT</option></select></div>
+    <div><label>DATE</label><input name="date" type="date" value="${today()}"></div></div>
+    <label>WHAT HAPPENED (OPTIONAL)</label><input name="outcome">
+    <div class="btns"><button class="key grn">SAVE RESULT</button></div></form>
+  ${bar('DELAY — STILL EXPECTED, BUT LATER', 'COUNTS AS A SLIP')}
+  <form class="f" data-form="catdelay" data-id="${c.id}"><div class="row">
+    <div><label>NEW EXPECTED DATE</label><input name="date" type="date" required></div>
+    <div><label>PRECISION</label><select name="precision">${['DAY', 'MONTH', 'QUARTER'].map(x => `<option ${c.precision === x ? 'selected' : ''}>${x}</option>`).join('')}</select></div></div>
+    <label>WHY IT SLIPPED</label><input name="reason" required>
+    <div class="btns"><button class="key yel">RECORD DELAY</button></div></form>`
+  : `<div class="field"><div class="k">OUTCOME (${c.resolved || ''})</div><div class="v">${esc(c.outcome) || '—'}</div></div><div class="btns">${btn('REOPEN', 'CAT ' + c.id + ' REOPEN')}</div>`}
+  ${bar('HISTORY')}
+  <table>${[{ date: c.created, action: 'ADDED', expected: c.history[0]?.fromExpected || c.originalExpected }, ...c.history].map(h => `<tr><td>${h.date}</td><td class="y">${h.action}</td><td>${h.action === 'DELAYED' ? `${esc(h.fromLabel)} → <span class="y">${esc(h.toLabel)}</span> · ${esc(h.reason || '')}` : h.action === 'ADDED' ? 'EXPECTED ' + esc(c.originalLabel || whenLabel(c)) : esc(h.note || '')}</td></tr>`).join('')}</table>
+  <div class="btns">${btn('ALL ' + c.ticker + ' CATALYSTS', c.ticker + ' CAT')}${btn('DELETE', 'CAT ' + c.id + ' DELETE', 'red')}</div>`;
+};
+SCREENS.CATS = () => {
+  const P = S.catalysts.filter(c => c.status === 'PENDING').sort((a, b) => a.expected.localeCompare(b.expected));
+  const od = P.filter(isOverdue), up = P.filter(c => !isOverdue(c));
+  const res = S.catalysts.filter(c => c.status !== 'PENDING' && c.resolved && days(c.resolved, today()) <= 365).sort((a, b) => b.resolved.localeCompare(a.resolved));
+  const hit = S.catalysts.filter(c => c.status === 'HIT').length, miss = S.catalysts.filter(c => c.status === 'MISSED').length;
+  const slips = S.catalysts.reduce((s, c) => s + (c.slips || 0), 0);
+  return `<div class="title"><h1>CATALYST TRACKER</h1><span class="sub">EVERY DATED EVENT YOUR THESES DEPEND ON</span></div>
+  <div class="stats">${stat('PENDING', P.length)}${stat('OVERDUE', od.length, od.length ? 'dn' : 'up')}${stat('HIT RATE', hit + miss ? Math.round(hit / (hit + miss) * 100) + '%' : '—')}${stat('HIT / MISSED', hit + ' / ' + miss)}${stat('TOTAL SLIPS', slips, slips ? 'y' : '')}</div>
+  ${od.length ? bar('OVERDUE — RESOLVE OR DELAY') + catTable(od, true) : ''}
+  ${bar('UPCOMING')}${catTable(up, true)}
+  ${bar('RESOLVED — LAST 12 MONTHS')}${catTable(res, true)}
+  ${bar('ADD CATALYST')}${catForm('')}`;
+};
 SCREENS.QUICK = ([t, mode]) => {
   const p = t && S.positions[t], th = t && currentThesis(t);
   return `<div class="title"><h1>${t ? 'QUICK NOTE — ' + t : 'QUICK ADD'}</h1><span class="sub">THE LAZY VERSION: ONE LINE + CONVICTION. UPGRADE TO A FULL MEMO ANY TIME; HISTORY IS KEPT.</span></div>
@@ -686,13 +771,14 @@ SCREENS.EVTS = ([m]) => {
   for (let i = 0; i < 42; i++) {
     const d = ymd(new Date(Y, M - 1, 1 - startDow + i));
     const evs = S.events.filter(e => e.date === d);
-    cells += `<div class="d ${d.slice(0, 7) !== base ? 'o' : ''} ${d === today() ? 't' : ''}"><span class="dn">${+d.slice(8)}</span>${evs.map(e => `<span class="ev ${held.has(e.ticker) ? 'held' : ''}" data-cmd="${e.ticker} EARN ${e.id}">${e.ticker} ${e.time || ''}</span>`).join('')}</div>`;
+    const cts = S.catalysts.filter(c => c.status === 'PENDING' && c.expected === d);
+    cells += `<div class="d ${d.slice(0, 7) !== base ? 'o' : ''} ${d === today() ? 't' : ''}"><span class="dn">${+d.slice(8)}</span>${evs.map(e => `<span class="ev ${held.has(e.ticker) ? 'held' : ''}" data-cmd="${e.ticker} EARN ${e.id}">${e.ticker} ${e.time || ''}</span>`).join('')}${cts.map(c => `<span class="ev cat ${isOverdue(c) ? 'od' : ''}" data-cmd="CAT ${c.id}">${c.precision === 'DAY' ? '◆' : '◇'} ${c.ticker} ${esc(c.title)}</span>`).join('')}</div>`;
   }
   const up = S.events.filter(e => e.date >= today()).sort((a, b) => a.date.localeCompare(b.date)).slice(0, 20);
-  return `<div class="title"><h1>EARNINGS CALENDAR</h1><span class="sub">${first.toLocaleString('en-US', { month: 'long', year: 'numeric' }).toUpperCase()}</span>
+  return `<div class="title"><h1>CALENDAR</h1><span class="sub">EARNINGS + CATALYSTS</span><span class="sub">${first.toLocaleString('en-US', { month: 'long', year: 'numeric' }).toUpperCase()}</span>
   <span style="margin-left:auto" class="btns">${btn('◀', 'EVTS ' + prevM)}${btn('TODAY', 'EVTS')}${btn('▶', 'EVTS ' + nextM)}</span></div>
   <div class="cal">${['SUN', 'MON', 'TUE', 'WED', 'THU', 'FRI', 'SAT'].map(d => `<div class="h">${d}</div>`).join('')}${cells}</div>
-  <p class="muted"><span class="ev held" style="display:inline;background:#7a4a00;color:#fff">&nbsp;HELD&nbsp;</span> <span style="background:#1d3f9e;color:#fff">&nbsp;WATCH&nbsp;</span> · DATES AUTO-UPDATE NIGHTLY ONCE THE DATA FEED IS LIVE</p>
+  <p class="muted"><span class="ev held" style="display:inline;background:#7a4a00;color:#fff">&nbsp;HELD&nbsp;</span> <span style="background:#1d3f9e;color:#fff">&nbsp;WATCH&nbsp;</span> <span class="ev cat" style="display:inline">&nbsp;◆ CATALYST&nbsp;</span> (◇ = DUE BY END OF MONTH/QUARTER) · DATES AUTO-UPDATE NIGHTLY ONCE THE DATA FEED IS LIVE</p>
   <div class="grid2"><div>${bar('UPCOMING')}
   ${up.length ? `<table><tr><th>DATE</th><th>TKR</th><th>TIME</th><th>PREP</th><th>IN</th></tr>${up.map(e => `<tr data-cmd="${e.ticker} EARN ${e.id}"><td>${e.date}</td><td class="y">${e.ticker}</td><td>${e.time || ''}</td><td>${e.pre?.expect ? '<span class="up">DONE</span>' : '<span class="flag">TODO</span>'}</td><td class="muted">${Math.round(days(today(), e.date))}D</td></tr>`).join('')}</table>` : '<p class="muted">NOTHING SCHEDULED.</p>'}
   </div><div>${bar('ADD EVENT MANUALLY')}
@@ -810,6 +896,9 @@ SCREENS.CNST = () => {
   const unexpl = ds.filter(d => !S.rationales[d.id] && strict(d.ticker));
   const pastE = S.events.filter(e => e.date < today() && days(e.date, today()) < 365);
   const noPre = pastE.filter(e => !e.pre?.expect), noPost = pastE.filter(e => !e.post?.what);
+  const catOD = S.catalysts.filter(isOverdue);
+  const catHit = S.catalysts.filter(c => c.status === 'HIT').length, catMiss = S.catalysts.filter(c => c.status === 'MISSED').length;
+  const slipped = S.catalysts.filter(c => c.slips).sort((a, b) => b.slips - a.slips);
   const drift = ts.map(t => ({ t, n: thesesFor(t).length - 1 })).filter(x => x.n > 0).sort((a, b) => b.n - a.n);
   // conviction vs outcome
   const H = history(), byC = {};
@@ -822,7 +911,11 @@ SCREENS.CNST = () => {
   ${line('REVIEW OVERDUE (FULL 90D · QUICK 180D)', stale, t => `<span class="link" data-cmd="${t} RVW">${t}</span>`)}
   ${line('TRADES WITHOUT A RATIONALE', unexpl, d => `<span class="link" data-cmd="WHY ${d.id}">${d.ticker} ${ACT_CODE[d.action]} ${d.date.slice(5)}</span>`)}
   ${line('EARNINGS WITHOUT PREP (12M)', noPre, e => `<span class="link" data-cmd="${e.ticker} EARN ${e.id}">${e.ticker} ${e.date.slice(5)}</span>`)}
-  ${line('EARNINGS WITHOUT DEBRIEF (12M)', noPost, e => `<span class="link" data-cmd="${e.ticker} EARN ${e.id}">${e.ticker} ${e.date.slice(5)}</span>`)}</table>
+  ${line('EARNINGS WITHOUT DEBRIEF (12M)', noPost, e => `<span class="link" data-cmd="${e.ticker} EARN ${e.id}">${e.ticker} ${e.date.slice(5)}</span>`)}
+  ${line('CATALYSTS OVERDUE (RESOLVE OR DELAY)', catOD, c => `<span class="link" data-cmd="CAT ${c.id}">${c.ticker} ${whenLabel(c)}</span>`)}</table>
+  ${bar('CATALYST DISCIPLINE', `<span class="link" data-cmd="CATS">OPEN TRACKER</span>`)}
+  <div class="stats">${stat('HIT RATE', catHit + catMiss ? Math.round(catHit / (catHit + catMiss) * 100) + '%' : '—')}${stat('HIT / MISSED', catHit + ' / ' + catMiss)}${stat('AVG SLIPS PER CATALYST', S.catalysts.length ? (S.catalysts.reduce((s, c) => s + (c.slips || 0), 0) / S.catalysts.length).toFixed(2) : '—')}</div>
+  ${slipped.length ? '<p>MOST-SLIPPED: ' + slipped.slice(0, 8).map(c => `<span class="tag link" data-cmd="CAT ${c.id}">${c.ticker} ↻${c.slips} ${esc(c.title.slice(0, 30))}</span>`).join(' ') + '</p><p class="muted">REPEATED SLIPS ON THE SAME NAME ARE AN EARLY SIGN THE THESIS IS DECAYING. CHECK THEM AGAINST YOUR KILL CRITERIA.</p>' : ''}
   <p class="muted">NOT COUNTED AS GAPS: ${uncovered.length} UNCOVERED${uncovered.length ? ' (<span class="link" data-cmd="TRIAGE">TRIAGE</span>)' : ''} · ${ts.filter(t => tierOf(t) === 'PASSIVE').length} PASSIVE. COVERAGE: ${['FULL', 'QUICK', 'PASSIVE', 'UNCOVERED'].map(x => x + ' ' + ts.filter(t => tierOf(t) === x).length).join(' · ')}</p>
   ${bar('CONVICTION VS. OUTCOME', 'AVG CONTRIBUTION PER POSITION-PERIOD')}
   <table><tr><th>CONVICTION</th><th class="n">POSITION-PERIODS</th><th class="n">AVG bps</th><th class="n">TOTAL bps</th></tr>
@@ -935,7 +1028,7 @@ SCREENS.STAT = ([t, sub]) => {
     need(t);
     if (!confirm('DELETE ' + t + ' AND ALL ITS THESES, REVIEWS AND EVENTS? (STATEMENT DATA IS KEPT)')) return false;
     delete S.positions[t];
-    S.theses = S.theses.filter(x => x.ticker !== t); S.reviews = S.reviews.filter(x => x.ticker !== t); S.events = S.events.filter(x => x.ticker !== t);
+    S.theses = S.theses.filter(x => x.ticker !== t); S.reviews = S.reviews.filter(x => x.ticker !== t); S.events = S.events.filter(x => x.ticker !== t); S.catalysts = S.catalysts.filter(x => x.ticker !== t);
     save(); status(t + ' DELETED'); return SCREENS.PORT();
   }
   return _STAT([t]);
@@ -995,6 +1088,29 @@ const FORMS = {
       if (line || conv) { const cur = currentThesis(t); S.theses.push({ ...(cur || {}), id: uid(), ticker: t, version: (cur?.version || 0) + 1, date: today(), thesis: line || cur?.thesis || '', conviction: conv ?? cur?.conviction ?? null, reason: 'TRIAGE' }); }
     }
     status(n + ' CLASSIFIED'); return 'PORT';
+  },
+  catadd(f, o) {
+    const t = (f.dataset.ticker || o.ticker || '').toUpperCase().replace(/[^A-Z0-9.\-]/g, '');
+    if (!t) throw new Error('TICKER REQUIRED');
+    if (!S.positions[t]) S.positions[t] = { ticker: t, name: '', sector: '', status: 'WATCH', created: today(), tier: 'QUICK' };
+    const expected = periodEnd(o.date, o.precision);
+    const c = { id: uid(), ticker: t, title: o.title, detail: o.detail, expected, precision: o.precision, status: 'PENDING', slips: 0, created: today(), resolved: null, outcome: '', history: [] };
+    c.originalLabel = whenLabel(c);
+    S.catalysts.push(c); status('CATALYST ADDED'); return current;
+  },
+  catresolve(f, o) {
+    const c = S.catalysts.find(x => x.id === f.dataset.id);
+    c.status = o.status; c.resolved = o.date || today(); c.outcome = o.outcome;
+    c.history.push({ date: c.resolved, action: o.status, note: o.outcome });
+    return 'CAT ' + c.id;
+  },
+  catdelay(f, o) {
+    const c = S.catalysts.find(x => x.id === f.dataset.id);
+    const fromLabel = whenLabel(c), ne = periodEnd(o.date, o.precision);
+    if (ne <= c.expected) throw new Error('THE NEW DATE MUST BE LATER THAN ' + fromLabel);
+    c.expected = ne; c.precision = o.precision; c.slips = (c.slips || 0) + 1;
+    c.history.push({ date: today(), action: 'DELAYED', fromLabel, toLabel: whenLabel(c), reason: o.reason });
+    return 'CAT ' + c.id;
   },
   journal(f, o) { S.journal.push({ id: uid(), date: today(), title: o.title, body: o.body, tickers: o.tickers.toUpperCase().split(/[\s,]+/).filter(Boolean) }); return 'JRNL'; },
   event(f, o) {
@@ -1125,6 +1241,14 @@ function buildDemo() {
   D.reviews.push({ id: uid(), ticker: 'NOVA', date: '2026-08-20', verdict: 'INTACT', note: 'NRR 114%, stable. Nothing new.' });
   D.journal.push({ id: uid(), date: '2026-09-01', title: 'Q4 POSITIONING', body: 'Adding capital. Want to concentrate in highest-conviction names rather than diversify into new ideas. Rule: no new position without a written kill criterion.', tickers: ['ACME', 'NOVA'] });
   const E = (ticker, date, time, pre = {}, post = {}) => D.events.push({ id: uid(), ticker, date, time, type: 'EARN', source: 'manual', pre, post });
+  const C = (ticker, title, created, expected, precision, status, extra = {}) => { const c = { id: uid(), ticker, title, detail: '', expected, precision, status, slips: 0, created, resolved: null, outcome: '', history: [], ...extra }; c.originalLabel = c.originalLabel || whenLabel(c); D.catalysts.push(c); };
+  C('ACME', 'First plant closure completed', '2026-07-31', '2026-09-30', 'QUARTER', 'HIT', { resolved: '2026-10-20', outcome: 'Done on schedule; GM +110bps.', history: [{ date: '2026-10-20', action: 'HIT', note: 'Done on schedule; GM +110bps.' }], detail: 'Proves management can execute the consolidation.' });
+  C('ACME', 'Second plant closure completed', '2026-07-31', '2027-03-31', 'QUARTER', 'PENDING', { detail: 'Delivers the remaining ~150bps of savings.' });
+  C('ACME', 'Investor day: multi-year margin target', '2026-10-20', '2027-03-31', 'MONTH', 'PENDING');
+  C('NOVA', 'New usage-based pricing live', '2026-07-31', '2027-01-31', 'MONTH', 'PENDING', { slips: 1, originalLabel: 'OCT 2026', history: [{ date: '2026-09-28', action: 'DELAYED', fromLabel: 'OCT 2026', toLabel: 'JAN 2027', reason: 'Rollout pushed to align with fiscal year.' }] });
+  C('NOVA', 'NRR re-accelerates above 115%', '2026-07-31', '2026-12-15', 'DAY', 'PENDING', { detail: 'Core of the thesis.' });
+  C('GLBX', 'Fall contract repricing flat-to-up', '2026-07-31', '2026-09-30', 'QUARTER', 'MISSED', { slips: 1, originalLabel: 'Q3 2026', resolved: '2026-10-08', outcome: 'Repricing -4%. Kill criterion hit.', history: [{ date: '2026-09-20', action: 'DELAYED', fromLabel: 'SEP 2026', toLabel: 'Q3 2026', reason: 'Negotiations ran long.' }, { date: '2026-10-08', action: 'MISSED', note: 'Repricing -4%. Kill criterion hit.' }] });
+  C('TIDE', 'FX headwind laps', '2026-08-12', '2027-06-30', 'QUARTER', 'PENDING');
   E('ACME', '2026-10-20', 'BMO', { expect: 'First closure complete; GM +80bps y/y.', change: 'Closure delayed or GM flat.' }, { what: 'GM +110bps, closure done.', impact: 'STRENGTHENED', action: 'ADDED 100 SH' });
   E('GLBX', '2026-10-08', 'AMC', { expect: 'Contract repricing flat to up.', change: 'Repricing negative.' }, { what: 'Repricing -4%.', impact: 'BROKEN', action: 'EXITED' });
   const t0 = today();
