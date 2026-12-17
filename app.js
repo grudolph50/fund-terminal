@@ -21,7 +21,7 @@ const cls = v => v == null || !isFinite(v) || Math.abs(v) < 1e-12 ? '' : v > 0 ?
 const conv = n => n ? '■'.repeat(n) + '□'.repeat(5 - n) : '—';
 const SHORT = { INTACT: 'INTACT', STRENGTHENED: 'STRONG', WEAKENED: 'WEAK', BROKEN: 'BROKEN' };
 const ACT_CODE = { INITIATE: 'I', ADD: 'A', TRIM: 'T', EXIT: 'X' };
-const FUNCS = ['HELP', 'PORT', 'POS', 'NEW', 'EDIT', 'THES', 'RVW', 'JRNL', 'EVTS', 'EARN', 'PERF', 'DECS', 'WHY', 'BMK', 'CNST', 'DATA', 'BACK', 'NAME', 'DEMO', 'STAT', 'LOCK', 'QUICK', 'TRIAGE'];
+const FUNCS = ['HELP', 'PORT', 'POS', 'NEW', 'EDIT', 'THES', 'RVW', 'JRNL', 'EVTS', 'EARN', 'PERF', 'DECS', 'WHY', 'BMK', 'CNST', 'DATA', 'BACK', 'NAME', 'DEMO', 'STAT', 'LOCK', 'QUICK', 'TRIAGE', 'SYNC'];
 
 // ---------- storage ----------
 const DB = {
@@ -55,6 +55,7 @@ const emptyState = () => ({
   benchPrices: {},        // TICKER -> {date: close}
   prices: {},             // TICKER -> {date: close}  (any ticker; feeds decision scoring after exits)
   lastBackup: null,
+  meta: {},               // {updated, device} — last local change, used when resolving sync conflicts
 });
 let S = emptyState();
 
@@ -81,6 +82,11 @@ const Vault = {
     catch (e) { throw new Error('WRONG PASSPHRASE'); }
     return { obj: JSON.parse(td.decode(pt)), key, salt, iter: rec.iter };
   },
+  async openWithKey(rec) {
+    if (!this.key || rec.salt !== b64(this.salt)) throw new Error('KEY MISMATCH');
+    try { return JSON.parse(td.decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(rec.iv) }, this.key, unb64(rec.ct)))); }
+    catch (e) { throw new Error('WRONG KEY'); }
+  },
   adopt(r) { this.key = r.key; this.salt = r.salt; this.iter = r.iter; },
 };
 let LOCKED = false;
@@ -88,13 +94,163 @@ let LOCKED = false;
 // Saves are serialized so a slow encrypt can never overwrite newer data with older data.
 // Write the new copy first, then remove the old one, so a crash never leaves you with neither.
 let saveChain = Promise.resolve();
-function save() {
+function save(opts = {}) {
+  if (!opts.quiet) S.meta = { updated: new Date().toISOString(), device: Sync.conf?.device || '' };
   const snap = JSON.stringify(S), key = Vault.key;
   saveChain = saveChain.then(async () => {
     if (key) { await DB.set('vault', await Vault.seal(snap)); await DB.del('state'); }
     else { await DB.set('state', snap); await DB.del('vault'); }
+    if (!opts.quiet) Sync.touched();
   }).catch(e => status('SAVE FAILED: ' + e.message, true));
   return saveChain;
+}
+
+// ---------- encrypted sync via a PRIVATE GitHub repository ----------
+// The file uploaded is the same AES-256-GCM vault stored on the device: GitHub only ever sees ciphertext.
+// Writes use GitHub's compare-and-swap (sha), so one device can never silently overwrite another's changes.
+const isEmptyState = x => !Object.keys(x.positions || {}).length && !(x.statements || []).length && !(x.journal || []).length && !(x.theses || []).length;
+function mergeStates(L, R) {
+  const M = JSON.parse(JSON.stringify(L));
+  const union = (a = [], b = [], key = 'id') => { const m = new Map(a.map(x => [x[key], x])); for (const x of b) if (!m.has(x[key])) m.set(x[key], x); return [...m.values()]; };
+  for (const k of ['theses', 'reviews', 'journal', 'events', 'benchmarks']) M[k] = union(L[k], R[k]);
+  M.statements = union(L.statements, R.statements, 'periodEnd');
+  M.positions = { ...(R.positions || {}), ...(L.positions || {}) };
+  M.rationales = { ...(R.rationales || {}), ...(L.rationales || {}) };
+  for (const k of ['benchPrices', 'prices']) { M[k] = {}; for (const src of [R[k] || {}, L[k] || {}]) for (const [t, ser] of Object.entries(src)) M[k][t] = { ...(M[k][t] || {}), ...ser }; }
+  const byT = {}; for (const v of M.theses) (byT[v.ticker] ||= []).push(v);
+  for (const vs of Object.values(byT)) vs.sort((a, b) => a.date.localeCompare(b.date) || a.version - b.version || a.id.localeCompare(b.id)).forEach((v, i) => v.version = i + 1);
+  if ((R.lastBackup || '') > (M.lastBackup || '')) M.lastBackup = R.lastBackup;
+  return M;
+}
+function formsDirty() {
+  const a = document.activeElement; if (a && a.closest && a.closest('#main') && /INPUT|TEXTAREA|SELECT/.test(a.tagName)) return true;
+  return [...document.querySelectorAll('#main input, #main textarea, #main select')].some(el => el.type === 'file' ? false
+    : el.tagName === 'SELECT' ? [...el.options].some(o => o.selected !== o.defaultSelected)
+    : el.type === 'checkbox' ? el.checked !== el.defaultChecked : el.value !== el.defaultValue);
+}
+const Sync = {
+  API: 'https://api.github.com', DEBOUNCE: 20000,
+  conf: null, state: 'OFF', detail: '', busy: false, again: false, timer: null, localRev: 0, pass: null, pending: null, lastOk: null,
+  confChain: Promise.resolve(),
+  set(st, detail = '') { this.state = st; this.detail = detail; paintSync(); },
+  async load() {
+    this.conf = null; const rec = await DB.get('sync');
+    if (rec && Vault.key) { try { this.conf = await Vault.openWithKey(rec); this.set(this.conf.dirty ? 'PENDING' : 'OK'); } catch (e) { this.set('ERROR', 'SYNC SETTINGS UNREADABLE — RECONNECT IN SYNC'); } }
+    else this.set('OFF');
+  },
+  saveConf() {
+    const c = this.conf && JSON.stringify(this.conf);
+    this.confChain = this.confChain.then(async () => { if (!c) return DB.del('sync'); if (Vault.key) await DB.set('sync', await Vault.seal(c)); });
+    return this.confChain;
+  },
+  async gh(method, path, body, accept = 'application/vnd.github+json') {
+    const c = this.conf; let r;
+    try {
+      r = await fetch(`${this.API}/repos/${encodeURIComponent(c.owner)}/${encodeURIComponent(c.repo)}${path}`, { method, cache: 'no-store',
+        headers: { Authorization: 'Bearer ' + c.token, Accept: accept, 'X-GitHub-Api-Version': '2022-11-28', ...(body ? { 'Content-Type': 'application/json' } : {}) },
+        body: body ? JSON.stringify(body) : undefined });
+    } catch (e) { const err = new Error('OFFLINE — WILL RETRY'); err.offline = true; throw err; }
+    if (r.status === 401) throw new Error('GITHUB TOKEN REJECTED OR EXPIRED — RECONNECT IN SYNC');
+    if (r.status === 403) throw new Error(r.headers.get('x-ratelimit-remaining') === '0' ? 'GITHUB RATE LIMIT — TRY LATER' : 'TOKEN LACKS ACCESS — IT NEEDS CONTENTS: READ AND WRITE ON THIS REPO');
+    return r;
+  },
+  async fetchRemote() {
+    const path = '/contents/' + this.conf.path, r = await this.gh('GET', path);
+    if (r.status === 404) return null;
+    if (!r.ok) throw new Error('GITHUB ERROR ' + r.status);
+    const j = await r.json();
+    let text = j.content ? td.decode(unb64(j.content.replace(/\s/g, ''))) : '';
+    if (!text) { const r2 = await this.gh('GET', path, null, 'application/vnd.github.raw+json'); if (!r2.ok) throw new Error('GITHUB ERROR ' + r2.status); text = await r2.text(); }
+    return { sha: j.sha, rec: JSON.parse(text) };
+  },
+  async openRemote(rec) {
+    if (rec.salt === b64(Vault.salt)) return Vault.openWithKey(rec);
+    // the passphrase was set or changed on another device: need it once to adopt the shared key
+    if (!this.pass) { this.set('PASSPHRASE', 'ENTER THE PASSPHRASE USED ON YOUR OTHER DEVICE'); return null; }
+    const r = await Vault.open(rec, this.pass);
+    Vault.adopt(r); await save({ quiet: true }); await this.saveConf();   // re-encrypt this device under the shared key
+    return r.obj;
+  },
+  async push(sha) {
+    const rev = this.localRev;
+    const rec = await Vault.seal(JSON.stringify(S));
+    const body = { message: 'sync ' + new Date().toISOString(), content: b64(te.encode(JSON.stringify(rec))) };
+    if (sha) body.sha = sha;
+    const r = await this.gh('PUT', '/contents/' + this.conf.path, body);
+    if (r.status === 409 || r.status === 422) return false;   // someone else wrote first
+    if (!r.ok) throw new Error('GITHUB ERROR ' + r.status);
+    const j = await r.json();
+    this.conf.lastSha = j.content.sha;
+    if (this.localRev === rev) this.conf.dirty = false;
+    await this.saveConf(); this.lastOk = new Date(); this.set(this.conf.dirty ? 'PENDING' : 'OK');
+    if (this.conf.dirty) this.schedule();
+    return true;
+  },
+  async sync() {
+    if (!this.conf || !Vault.key || LOCKED) return;
+    if (this.busy) { this.again = true; return; }
+    this.busy = true; clearTimeout(this.timer); this.set('SYNCING');
+    try {
+      for (let i = 0; i < 3; i++) {
+        const remote = await this.fetchRemote();
+        if (!remote) { if (await this.push(null)) return; continue; }
+        if (remote.sha === this.conf.lastSha) {
+          if (!this.conf.dirty) { this.lastOk = new Date(); return this.set('OK'); }
+          if (await this.push(remote.sha)) return; continue;
+        }
+        const R = await this.openRemote(remote.rec); if (!R) return;
+        if (this.conf.dirty || (!this.conf.lastSha && !isEmptyState(S))) { this.pending = { sha: remote.sha, R }; return this.set('CONFLICT', 'BOTH DEVICES HAVE CHANGES — OPEN SYNC'); }
+        return await this.apply(R, remote.sha);
+      }
+      this.set('ERROR', 'COULD NOT SETTLE WITH THE CLOUD COPY — TRY SYNC NOW');
+    } catch (e) { this.set(e.offline ? 'OFFLINE' : 'ERROR', e.message); }
+    finally { this.busy = false; if (this.again) { this.again = false; this.schedule(1000); } }
+  },
+  async apply(R, sha) {
+    S = Object.assign(emptyState(), R); migrate();
+    this.conf.lastSha = sha; this.conf.dirty = false; this.pending = null;
+    await save({ quiet: true }); await this.saveConf();
+    this.lastOk = new Date(); this.set('OK'); paintHeader();
+    if (!formsDirty()) refresh(); else status('UPDATED FROM YOUR OTHER DEVICE — REOPEN THIS SCREEN TO SEE IT');
+  },
+  async resolve(how) {
+    const p = this.pending; if (!p || this.busy) return;
+    if (how === 'REMOTE') return this.apply(p.R, p.sha);
+    if (how === 'MERGE') { S = mergeStates(S, p.R); migrate(); }
+    this.pending = null; this.conf.dirty = true; this.localRev++;
+    await save({ quiet: true });
+    this.busy = true;
+    let ok = false;
+    try { ok = await this.push(p.sha); } catch (e) { this.set(e.offline ? 'OFFLINE' : 'ERROR', e.message); }
+    finally { this.busy = false; }
+    if (!ok && this.state !== 'OFFLINE' && this.state !== 'ERROR') return this.sync();
+  },
+  touched() { this.localRev++; if (!this.conf) return; this.conf.dirty = true; this.saveConf(); if (!this.pending) this.set('PENDING'); this.schedule(); },
+  schedule(ms = this.DEBOUNCE) { if (!this.conf) return; clearTimeout(this.timer); this.timer = setTimeout(() => this.sync(), ms); },
+  async flush() { if (this.conf?.dirty && !this.busy && !this.pending) await Promise.race([this.sync(), new Promise(r => setTimeout(r, 6000))]); },
+  async connect(o) {
+    const m = (o.repo || '').trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\.git$/, '').replace(/\/$/, '').split('/');
+    if (m.length !== 2 || !m[0] || !m[1]) throw new Error('REPOSITORY MUST LOOK LIKE yourname/fund-terminal-data');
+    if (!(o.token || '').trim()) throw new Error('PASTE YOUR GITHUB TOKEN');
+    await Vault.open(await DB.get('vault'), o.pass);   // confirms the passphrase before anything else
+    this.conf = { owner: m[0], repo: m[1], token: o.token.trim(), path: 'vault.json', device: (o.device || 'DEVICE').toUpperCase().slice(0, 20), lastSha: null, dirty: false };
+    try {
+      const r = await this.gh('GET', '');
+      if (!r.ok) throw new Error(r.status === 404 ? 'REPOSITORY NOT FOUND, OR THE TOKEN CANNOT SEE IT' : 'GITHUB ERROR ' + r.status);
+      const j = await r.json();
+      if (!j.private) throw new Error('REFUSED: THAT REPOSITORY IS PUBLIC. SYNC ONLY WORKS WITH A PRIVATE REPOSITORY.');
+    } catch (e) { this.conf = null; this.set('OFF'); throw e; }
+    await this.saveConf();
+    this.pass = o.pass; try { await this.sync(); } finally { this.pass = null; }
+    if (this.state === 'ERROR') throw new Error(this.detail);
+  },
+  disconnect() { this.conf = null; this.pending = null; clearTimeout(this.timer); this.set('OFF'); return this.saveConf(); },
+};
+function paintSync() {
+  const el = document.getElementById('sync'); if (!el) return;
+  const m = { OFF: ['', ''], OK: ['SYNC ✓', 'up'], PENDING: ['SYNC ↑', 'y'], SYNCING: ['SYNC …', 'c'], OFFLINE: ['SYNC OFFLINE', 'muted'],
+    ERROR: ['SYNC ERROR', 'dn'], CONFLICT: ['SYNC CONFLICT', 'dn blink'], PASSPHRASE: ['SYNC: PASSPHRASE?', 'dn blink'] }[Sync.state] || ['', ''];
+  el.textContent = m[0]; el.className = m[1]; el.title = Sync.detail;
 }
 
 // ---------- coverage tiers ----------
@@ -316,6 +472,7 @@ NOTES & CALENDAR
 DATA
   DATA                 Import statements, backup / restore, settings
   LOCK                 Passphrase encryption, auto-lock      LOCK NOW  locks immediately
+  SYNC                 Encrypted sync between iPad and computer   SYNC NOW  syncs immediately
   NAME MY CAPITAL      Rename the fund
   DEMO                 Load sample data (only when empty)
 
@@ -687,7 +844,7 @@ ${bar('BACKUP & RESTORE', 'LAST BACKUP: ' + (S.lastBackup || 'NEVER'))}
 <form class="f"><div class="row"><div><label>PASSPHRASE OF THE BACKUP (IF ENCRYPTED)</label><input type="password" id="restore-pass" autocomplete="off"></div>
 <div><label>&nbsp;</label><label class="key sm yel" style="display:inline-block;margin:0">RESTORE FROM FILE<input type="file" id="f-restore" accept=".json,application/json" style="display:none"></label></div></div></form>
 ${bar('SECURITY', Vault.key ? 'ENCRYPTED · AUTO-LOCK ON' : 'NOT ENCRYPTED')}
-<div class="btns">${btn('PASSPHRASE & LOCK SETTINGS', 'LOCK')}</div>
+<div class="btns">${btn('PASSPHRASE & LOCK SETTINGS', 'LOCK')}${btn('SYNC ACROSS DEVICES', 'SYNC')}</div>
 ${bar('SETTINGS')}
 <form class="f" data-form="settings"><div class="row"><div><label>FUND NAME</label><input name="name" value="${esc(S.fund.name)}"></div><div><label>INCEPTION</label><input name="inception" type="date" value="${S.fund.inception}"></div></div>
 <div class="btns"><button class="key grn">SAVE</button></div></form>
@@ -710,6 +867,50 @@ SCREENS.LOCK = ([sub]) => {
   ${bar('REMOVE ENCRYPTION')}
   <form class="f" data-form="rmpass"><label>CURRENT PASSPHRASE</label><input type="password" name="cur" required autocomplete="current-password"><div class="btns"><button class="key red">DECRYPT AND REMOVE PASSPHRASE</button></div></form>`;
 };
+SCREENS.SYNC = ([sub]) => {
+  if (sub === 'NOW') { Sync.sync().then(() => { if (current.startsWith('SYNC')) go('SYNC', false); status(Sync.detail || ''); }); return false; }
+  if (['MERGE', 'LOCAL', 'REMOTE'].includes(sub)) {
+    if (sub === 'LOCAL' && !confirm('OVERWRITE THE CLOUD COPY WITH THIS DEVICE? CHANGES MADE ONLY ON THE OTHER DEVICE WILL BE LOST.')) return false;
+    if (sub === 'REMOTE' && !confirm('REPLACE THIS DEVICE WITH THE CLOUD COPY? CHANGES MADE ONLY ON THIS DEVICE WILL BE LOST.')) return false;
+    Sync.resolve(sub).then(() => { go('SYNC', false); status(Sync.state === 'OK' ? 'SYNCED' : Sync.detail); }); return false;
+  }
+  if (sub === 'DISCONNECT') { if (!confirm('DISCONNECT THIS DEVICE FROM SYNC? YOUR LOCAL DATA AND THE CLOUD COPY ARE BOTH KEPT.')) return false; Sync.disconnect(); }
+  const head = `<div class="title"><h1>SYNC</h1><span class="sub">END-TO-END ENCRYPTED · VIA A PRIVATE GITHUB REPOSITORY</span></div>`;
+  if (!Vault.key) return head + `<p>SYNC UPLOADS ONLY ENCRYPTED DATA, SO A PASSPHRASE IS REQUIRED FIRST.</p><div class="btns">${btn('SET A PASSPHRASE', 'LOCK', 'grn')}</div>
+    <p class="muted">USE THE SAME PASSPHRASE ON EVERY DEVICE.</p>`;
+  if (!Sync.conf) return head + `
+  <p>YOUR DATA IS ENCRYPTED ON THIS DEVICE BEFORE UPLOAD. GITHUB STORES ONLY SCRAMBLED BYTES IT CANNOT READ. EVERY SYNC IS KEPT AS AN ENCRYPTED VERSION YOU CAN ROLL BACK TO.</p>
+  ${bar('ONE-TIME SETUP (≈5 MIN)')}
+  <pre class="help">${esc(`1. GITHUB → NEW REPOSITORY → name it  fund-terminal-data  → choose PRIVATE → Create.
+2. GITHUB → Settings → Developer settings → Personal access tokens → Fine-grained tokens → Generate new token
+     Repository access:   Only select repositories → fund-terminal-data
+     Permissions:         Repository permissions → Contents → Read and write   (nothing else)
+     Expiration:          up to 1 year — put a reminder in your calendar to renew it
+3. Copy the token and paste it below. Store it in your password manager too; you'll need it for each device.
+4. Use the SAME passphrase on every device. Connect the device that has your data first.`)}</pre>
+  <form class="f" data-form="syncconnect"><div class="row">
+    <div><label>PRIVATE REPOSITORY (OWNER/NAME)</label><input name="repo" required placeholder="yourname/fund-terminal-data" autocapitalize="off" autocorrect="off" spellcheck="false"></div>
+    <div><label>NAME THIS DEVICE</label><input name="device" required placeholder="IPAD / MAC" autocapitalize="characters"></div></div>
+    <label>GITHUB FINE-GRAINED TOKEN (STORED ENCRYPTED ON THIS DEVICE)</label><input name="token" type="password" required autocomplete="off">
+    <label>YOUR FUND TERMINAL PASSPHRASE</label><input name="pass" type="password" required autocomplete="current-password">
+    <div class="btns"><button class="key grn">CONNECT & SYNC</button></div></form>`;
+  const c = Sync.conf, p = Sync.pending;
+  const sum = x => `${Object.keys(x.positions || {}).length} POSITIONS · ${(x.theses || []).length} THESIS VERSIONS · ${(x.journal || []).length} JOURNAL · ${(x.statements || []).length} STATEMENTS`;
+  const when = m => m?.updated ? m.updated.replace('T', ' ').slice(0, 16) + (m.device ? ' ON ' + esc(m.device) : '') : 'UNKNOWN';
+  return head + `
+  <div class="stats">${stat('STATUS', Sync.state, Sync.state === 'OK' ? 'up' : ['ERROR', 'CONFLICT', 'PASSPHRASE'].includes(Sync.state) ? 'dn' : '')}${stat('LAST SYNC', Sync.lastOk ? Sync.lastOk.toTimeString().slice(0, 8) : '—')}${stat('THIS DEVICE', esc(c.device))}${stat('REPOSITORY', esc(c.owner + '/' + c.repo) + ' <span class="muted">(PRIVATE)</span>')}</div>
+  ${Sync.detail ? `<p class="${Sync.state === 'OK' ? 'muted' : 'flag'}">${esc(Sync.detail)}</p>` : ''}
+  ${Sync.state === 'PASSPHRASE' ? `${bar('PASSPHRASE NEEDED')}<p>THE PASSPHRASE WAS SET OR CHANGED ON ANOTHER DEVICE. ENTER IT ONCE; THIS DEVICE WILL SWITCH TO IT.</p>
+    <form class="f" data-form="syncpass"><label>PASSPHRASE FROM YOUR OTHER DEVICE</label><input name="pass" type="password" required autocomplete="current-password"><div class="btns"><button class="key grn">CONTINUE</button></div></form>` : ''}
+  ${p ? `${bar('CONFLICT — BOTH DEVICES CHANGED')}
+    <table><tr><th></th><th>LAST CHANGE</th><th>CONTENTS</th></tr>
+    <tr><td class="y">THIS DEVICE</td><td>${when(S.meta)}</td><td>${sum(S)}</td></tr>
+    <tr><td class="y">CLOUD COPY</td><td>${when(p.R.meta)}</td><td>${sum(p.R)}</td></tr></table>
+    <div class="btns">${btn('MERGE BOTH (RECOMMENDED)', 'SYNC MERGE', 'grn')}${btn('KEEP THIS DEVICE', 'SYNC LOCAL')}${btn('KEEP CLOUD COPY', 'SYNC REMOTE')}</div>
+    <p class="muted">MERGE KEEPS EVERY THESIS VERSION, REVIEW, JOURNAL ENTRY, EVENT AND STATEMENT FROM BOTH SIDES. WHERE THE SAME ITEM WAS EDITED ON BOTH, THIS DEVICE'S EDIT WINS. ITEMS DELETED ON ONE DEVICE MAY REAPPEAR.</p>` : ''}
+  <div class="btns">${btn('SYNC NOW', 'SYNC NOW', 'grn')}${btn('DISCONNECT THIS DEVICE', 'SYNC DISCONNECT', 'red')}</div>
+  <p class="muted">SYNCS ON OPEN, EVERY 3 MIN WHILE OPEN, ~20 SEC AFTER A CHANGE, AND WHEN YOU LEAVE THE APP. WORKS OFFLINE — CHANGES UPLOAD WHEN YOU'RE BACK ONLINE. IF THE TOKEN EXPIRES: DISCONNECT, MAKE A NEW TOKEN, RECONNECT.</p>`;
+};
 SCREENS.NAME = (a, raw) => { S.fund.name = raw.replace(/^\s*NAME\s+/i, '').toUpperCase() || S.fund.name; save(); paintHeader(); return SCREENS.PORT(); };
 
 // ---------- actions with side effects (return false = no navigation) ----------
@@ -717,7 +918,7 @@ const _DATA = SCREENS.DATA;
 SCREENS.DATA = ([sub]) => {
   if (sub === 'BACKUP') { backup(); return false; }
   if (sub === 'ERASE') {
-    if (confirm('ERASE EVERYTHING ON THIS DEVICE? MAKE A BACKUP FIRST.') && confirm('ARE YOU SURE?')) { S = emptyState(); Vault.key = null; save(); paintHeader(); status('ALL DATA ERASED'); return SCREENS.PORT(); }
+    if (confirm('ERASE EVERYTHING ON THIS DEVICE? MAKE A BACKUP FIRST.') && confirm('ARE YOU SURE?')) { S = emptyState(); Sync.disconnect(); Vault.key = null; save({ quiet: true }); paintHeader(); status('ALL DATA ERASED'); return SCREENS.PORT(); }
     return false;
   }
   return _DATA();
@@ -822,15 +1023,21 @@ const FORMS = {
     status('DERIVING KEY…');
     const salt = crypto.getRandomValues(new Uint8Array(16));
     Vault.adopt({ key: await Vault.derive(o.p1, salt, Vault.ITER), salt, iter: Vault.ITER });
+    await Sync.saveConf();   // re-seal sync settings under the new key
     return 'LOCK';
   },
+  async syncconnect(f, o) { await Sync.connect(o); status(Sync.state === 'CONFLICT' ? 'BOTH DEVICES HAVE DATA — CHOOSE HOW TO COMBINE THEM' : 'CONNECTED & SYNCED'); return 'SYNC'; },
+  async syncpass(f, o) { Sync.pass = o.pass; try { await Sync.sync(); } finally { Sync.pass = null; } return 'SYNC'; },
   async rmpass(f, o) {
+    if (Sync.conf) throw new Error('DISCONNECT SYNC FIRST (SYNC SCREEN) — SYNC REQUIRES ENCRYPTION');
     const rec = await DB.get('vault'); if (rec) await Vault.open(rec, o.cur);
     if (!confirm('STORE YOUR DATA UNENCRYPTED ON THIS DEVICE?')) throw new Error('CANCELLED');
     Vault.key = null; return 'LOCK';
   },
   settings(f, o) { S.fund.name = o.name.toUpperCase(); S.fund.inception = o.inception; paintHeader(); return 'DATA'; },
 };
+
+FORMS.syncconnect.noSave = FORMS.syncpass.noSave = true;
 
 // ---------- import / backup ----------
 function importStatement(j) {
@@ -948,7 +1155,7 @@ document.addEventListener('submit', async e => {
   if (f.id === 'unlock') return;
   if (f.id === 'cmdbar') return go($('#cmd').value);
   const h = FORMS[f.dataset.form]; if (!h) return;
-  try { const next = await h(f, formData(f)); await save(); paintHeader(); status('SAVED'); go(next); status('SAVED'); }
+  try { const next = await h(f, formData(f)); if (!h.noSave) await save(); paintHeader(); const msg = h.noSave ? $('#status').textContent : 'SAVED'; status(msg); go(next); status(msg); }
   catch (err) { status(err.message, true); }
 });
 document.addEventListener('change', async e => {
@@ -962,7 +1169,7 @@ document.addEventListener('change', async e => {
       if (j.fundTerminalVault) { const pass = $('#restore-pass')?.value; if (!pass) throw new Error('THIS BACKUP IS ENCRYPTED — ENTER ITS PASSPHRASE FIRST'); opened = await Vault.open(j, pass); j = opened.obj; }
       if (!j.schema || !j.positions) throw new Error('NOT A FUND TERMINAL BACKUP');
       if (!confirm('REPLACE ALL CURRENT DATA WITH THIS BACKUP?')) return;
-      if (opened) Vault.adopt(opened);
+      if (opened) { Vault.adopt(opened); await Sync.saveConf(); }
       S = Object.assign(emptyState(), j); migrate(); await save(); paintHeader(); go('PORT'); status('RESTORED' + (opened ? ' — DEVICE NOW USES THE BACKUP\'S PASSPHRASE' : '')); }
     catch (err) { status('RESTORE FAILED: ' + err.message, true); }
   }
@@ -971,13 +1178,16 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape') go('BACK'); 
 
 const AUTOLOCK_MIN = 15;
 let lastActive = Date.now(), hiddenAt = 0;
-function lockNow() { saveChain.then(() => { S = emptyState(); Vault.key = null; location.replace(location.pathname); }); }
+function lockNow() { Promise.resolve(Sync.flush()).then(() => saveChain).then(() => { S = emptyState(); Vault.key = null; location.replace(location.pathname); }); }
 ['pointerdown', 'keydown'].forEach(ev => document.addEventListener(ev, () => lastActive = Date.now(), true));
 setInterval(() => { if (Vault.key && Date.now() - lastActive > AUTOLOCK_MIN * 60e3) lockNow(); }, 30000);
+setInterval(() => { if (!document.hidden && !LOCKED) Sync.sync(); }, 180000);
+window.addEventListener('online', () => { if (!LOCKED) Sync.sync(); });
 document.addEventListener('visibilitychange', () => {
   document.body.classList.toggle('veil', document.hidden && !!Vault.key);   // hide figures in the app switcher
-  if (document.hidden) hiddenAt = Date.now();
+  if (document.hidden) { hiddenAt = Date.now(); Sync.flush(); }
   else if (Vault.key && hiddenAt && Date.now() - hiddenAt > 5 * 60e3) lockNow();
+  else if (!LOCKED) Sync.sync();
 });
 function lockScreen(rec) {
   LOCKED = true;
@@ -987,7 +1197,7 @@ function lockScreen(rec) {
   <div class="btns"><button class="key grn">UNLOCK</button></div></form>`;
   $('#unlock').addEventListener('submit', async e => {
     e.preventDefault(); e.stopPropagation(); status('UNLOCKING…');
-    try { const r = await Vault.open(rec, new FormData(e.target).get('pass')); Vault.adopt(r); S = Object.assign(emptyState(), r.obj); migrate(); LOCKED = false; boot(); }
+    try { const pass = new FormData(e.target).get('pass'); const r = await Vault.open(rec, pass); Vault.adopt(r); Sync.pass = pass; S = Object.assign(emptyState(), r.obj); migrate(); LOCKED = false; boot(); }
     catch (err) { status(err.message, true); }
   });
 }
@@ -1003,8 +1213,9 @@ function lockScreen(rec) {
   boot();
 })();
 async function boot() {
-  migrate(); paintHeader(); status('');
+  migrate(); await Sync.load(); paintHeader(); status('');
   go(location.hash ? decodeURIComponent(location.hash.slice(1)) : 'PORT');
   await pullFeeds(); paintHeader();
+  if (Sync.conf) { try { await Sync.sync(); } finally { Sync.pass = null; } } else Sync.pass = null;
   if (S.lastBackup && days(S.lastBackup, today()) > 14 && tickers().length) status('REMINDER: LAST BACKUP WAS ' + S.lastBackup + ' — DATA > BACKUP NOW');
 }

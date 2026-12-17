@@ -2,9 +2,9 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<!-- Security policy: the app may load code and data ONLY from its own site. It cannot send your data to any other server,
+<!-- Security policy: the app may load code and data ONLY from its own site. The only outside connection allowed is api.github.com (encrypted sync),
      and no third-party scripts, analytics or fonts can run. -->
-<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; worker-src 'self'; manifest-src 'self'">
+<meta http-equiv="Content-Security-Policy" content="default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; connect-src 'self' https://api.github.com; font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; worker-src 'self'; manifest-src 'self'">
 <meta name="referrer" content="no-referrer">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, user-scalable=no">
 <meta name="apple-mobile-web-app-capable" content="yes">
@@ -23,6 +23,7 @@
   <header id="top">
     <div id="brand"><span class="inv">FUND TERMINAL</span> <span id="fundname"></span></div>
     <div id="ticker-tape"></div>
+    <span id="sync" data-cmd="SYNC" style="cursor:pointer"></span>
     <div id="clock"></div>
   </header>
   <form id="cmdbar" autocomplete="off">
