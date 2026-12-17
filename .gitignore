@@ -1,0 +1,18 @@
+# ---- NEVER COMMIT PERSONAL FINANCIAL DATA ----
+# Statements, imports, exports and backups stay on your devices only.
+*.pdf
+*.csv
+*.xls
+*.xlsx
+*.xlsm
+*.ofx
+*.qfx
+statement*.json
+*statement*.json
+fund-terminal-backup*.json
+*backup*.json
+private/
+statements/
+models/
+.env
+.DS_Store

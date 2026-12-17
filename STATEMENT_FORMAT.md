@@ -5,7 +5,7 @@ One file = one performance period. Re-importing a file with the same `periodEnd`
 
 ```json
 {
-  "source": "Baird monthly statement, acct ...1234",
+  "source": "Baird monthly statement, acct …1234",
   "periodStart": "2026-11-01",
   "periodEnd":   "2026-11-30",
   "nav": 152340.55,
@@ -31,6 +31,7 @@ One file = one performance period. Re-importing a file with the same `periodEnd`
 ```
 
 Rules
+- **Privacy:** the file contains no name, address or full account number. The app discards any field not shown here on import.
 - `amount` is the cash effect on the account (buys negative, sells positive), net of commissions.
 - `price` on holdings is the statement's month-end mark.
 - `DEP` / `WD` are external flows (money in/out of the fund). They are excluded from returns.

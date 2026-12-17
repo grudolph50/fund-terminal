@@ -99,3 +99,6 @@ del{background:#4a0f0f;color:#ff9b9b}
 .cal .ev.held{background:#7a4a00}
 pre.help{color:var(--white);white-space:pre-wrap;line-height:1.45}
 .blink{animation:b 1s steps(1) infinite}@keyframes b{50%{opacity:0}}
+
+/* privacy veil when the app is backgrounded (locked mode) */
+.veil #main,.veil #ticker-tape,.veil #status{visibility:hidden}

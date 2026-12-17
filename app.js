@@ -21,7 +21,7 @@ const cls = v => v == null || !isFinite(v) || Math.abs(v) < 1e-12 ? '' : v > 0 ?
 const conv = n => n ? '■'.repeat(n) + '□'.repeat(5 - n) : '—';
 const SHORT = { INTACT: 'INTACT', STRENGTHENED: 'STRONG', WEAKENED: 'WEAK', BROKEN: 'BROKEN' };
 const ACT_CODE = { INITIATE: 'I', ADD: 'A', TRIM: 'T', EXIT: 'X' };
-const FUNCS = ['HELP', 'PORT', 'POS', 'NEW', 'EDIT', 'THES', 'RVW', 'JRNL', 'EVTS', 'EARN', 'PERF', 'DECS', 'WHY', 'BMK', 'CNST', 'DATA', 'BACK', 'NAME', 'DEMO', 'STAT'];
+const FUNCS = ['HELP', 'PORT', 'POS', 'NEW', 'EDIT', 'THES', 'RVW', 'JRNL', 'EVTS', 'EARN', 'PERF', 'DECS', 'WHY', 'BMK', 'CNST', 'DATA', 'BACK', 'NAME', 'DEMO', 'STAT', 'LOCK'];
 
 // ---------- storage ----------
 const DB = {
@@ -36,6 +36,7 @@ const DB = {
     });
   },
   async get(k) { const db = await this.open(); return new Promise((res, rej) => { const q = db.transaction('kv').objectStore('kv').get(k); q.onsuccess = () => res(q.result); q.onerror = () => rej(q.error); }); },
+  async del(k) { const db = await this.open(); return new Promise((res, rej) => { const tx = db.transaction('kv', 'readwrite'); tx.objectStore('kv').delete(k); tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); }); },
   async set(k, v) { const db = await this.open(); return new Promise((res, rej) => { const tx = db.transaction('kv', 'readwrite'); tx.objectStore('kv').put(v, k); tx.oncomplete = () => res(); tx.onerror = () => rej(tx.error); }); },
 };
 
@@ -56,7 +57,45 @@ const emptyState = () => ({
   lastBackup: null,
 });
 let S = emptyState();
-async function save() { await DB.set('state', S); }
+
+// ---------- encryption at rest (optional passphrase) ----------
+// AES-256-GCM, key derived with PBKDF2-SHA256. The key lives only in memory while unlocked.
+const te = new TextEncoder(), td = new TextDecoder();
+function b64(buf) { const u = new Uint8Array(buf); let s = ''; for (let i = 0; i < u.length; i += 0x8000) s += String.fromCharCode.apply(null, u.subarray(i, i + 0x8000)); return btoa(s); }
+const unb64 = s => Uint8Array.from(atob(s), c => c.charCodeAt(0));
+const Vault = {
+  ITER: 600000, key: null, salt: null, iter: 600000,
+  async derive(pass, salt, iter) {
+    const base = await crypto.subtle.importKey('raw', te.encode(pass), 'PBKDF2', false, ['deriveKey']);
+    return crypto.subtle.deriveKey({ name: 'PBKDF2', salt, iterations: iter, hash: 'SHA-256' }, base, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+  },
+  async seal(text) {
+    const iv = crypto.getRandomValues(new Uint8Array(12));
+    const ct = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, this.key, te.encode(text));
+    return { fundTerminalVault: 1, kdf: 'PBKDF2-SHA256', iter: this.iter, salt: b64(this.salt), iv: b64(iv), ct: b64(ct) };
+  },
+  async open(rec, pass) {
+    const salt = unb64(rec.salt), key = await this.derive(pass, salt, rec.iter);
+    let pt;
+    try { pt = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: unb64(rec.iv) }, key, unb64(rec.ct)); }
+    catch (e) { throw new Error('WRONG PASSPHRASE'); }
+    return { obj: JSON.parse(td.decode(pt)), key, salt, iter: rec.iter };
+  },
+  adopt(r) { this.key = r.key; this.salt = r.salt; this.iter = r.iter; },
+};
+let LOCKED = false;
+
+// Saves are serialized so a slow encrypt can never overwrite newer data with older data.
+// Write the new copy first, then remove the old one, so a crash never leaves you with neither.
+let saveChain = Promise.resolve();
+function save() {
+  const snap = JSON.stringify(S), key = Vault.key;
+  saveChain = saveChain.then(async () => {
+    if (key) { await DB.set('vault', await Vault.seal(snap)); await DB.del('state'); }
+    else { await DB.set('state', snap); await DB.del('vault'); }
+  }).catch(e => status('SAVE FAILED: ' + e.message, true));
+  return saveChain;
+}
 
 // ---------- domain helpers ----------
 const tickers = () => Object.keys(S.positions).sort();
@@ -195,6 +234,7 @@ const hist = [];
 let current = 'PORT';
 function status(m, err) { const el = $('#status'); el.textContent = m || ''; el.className = err ? 'err' : ''; }
 function go(raw, push = true) {
+  if (LOCKED) return status('LOCKED — ENTER PASSPHRASE', true);
   const parts = String(raw || '').trim().toUpperCase().split(/\s+/).filter(Boolean);
   if (!parts.length) return;
   if (parts[0] === 'BACK') { hist.pop(); const p = hist.pop(); return go(p || 'PORT'); }
@@ -253,6 +293,7 @@ NOTES & CALENDAR
 
 DATA
   DATA                 Import statements, backup / restore, settings
+  LOCK                 Passphrase encryption, auto-lock      LOCK NOW  locks immediately
   NAME MY CAPITAL      Rename the fund
   DEMO                 Load sample data (only when empty)
 
@@ -581,13 +622,34 @@ ${bar('IMPORT STATEMENT', 'JSON PREPARED BY CLAUDE FROM YOUR BAIRD STATEMENTS')}
 <p class="muted">${S.statements.length} STATEMENTS LOADED${S.statements.length ? ': ' + statementsSorted().map(s => s.periodEnd).join(', ') : ''}</p>
 ${bar('BACKUP & RESTORE', 'LAST BACKUP: ' + (S.lastBackup || 'NEVER'))}
 <p>SAVE BACKUPS TO iCLOUD DRIVE (FILES APP). DO THIS AFTER EVERY SESSION OF WRITING.</p>
-<div class="btns">${btn('BACKUP NOW', 'DATA BACKUP', 'grn')} <label class="key sm yel" style="display:inline-block">RESTORE FROM FILE<input type="file" id="f-restore" accept=".json,application/json" style="display:none"></label></div>
+<p>${Vault.key ? '<span class="up">BACKUPS ARE ENCRYPTED WITH YOUR PASSPHRASE.</span>' : '<span class="flag">BACKUPS ARE NOT ENCRYPTED.</span> SET A PASSPHRASE IN <span class="link" data-cmd="LOCK">LOCK</span> FIRST.'}</p>
+<div class="btns">${btn('BACKUP NOW', 'DATA BACKUP', 'grn')}</div>
+<form class="f"><div class="row"><div><label>PASSPHRASE OF THE BACKUP (IF ENCRYPTED)</label><input type="password" id="restore-pass" autocomplete="off"></div>
+<div><label>&nbsp;</label><label class="key sm yel" style="display:inline-block;margin:0">RESTORE FROM FILE<input type="file" id="f-restore" accept=".json,application/json" style="display:none"></label></div></div></form>
+${bar('SECURITY', Vault.key ? 'ENCRYPTED · AUTO-LOCK ON' : 'NOT ENCRYPTED')}
+<div class="btns">${btn('PASSPHRASE & LOCK SETTINGS', 'LOCK')}</div>
 ${bar('SETTINGS')}
 <form class="f" data-form="settings"><div class="row"><div><label>FUND NAME</label><input name="name" value="${esc(S.fund.name)}"></div><div><label>INCEPTION</label><input name="inception" type="date" value="${S.fund.inception}"></div></div>
 <div class="btns"><button class="key grn">SAVE</button></div></form>
 ${bar('DANGER ZONE')}
 <div class="btns">${btn('ERASE ALL DATA', 'DATA ERASE', 'red')}</div>`;
 
+SCREENS.LOCK = ([sub]) => {
+  if (sub === 'NOW') { if (Vault.key) { lockNow(); return false; } }
+  if (!Vault.key) return `<div class="title"><h1>SECURITY</h1><span class="sub">ENCRYPT EVERYTHING ON THIS iPAD WITH A PASSPHRASE</span></div>
+  <p>WITH A PASSPHRASE SET: YOUR DATA IS STORED ENCRYPTED (AES-256), BACKUPS ARE ENCRYPTED, AND THE APP LOCKS AFTER ${AUTOLOCK_MIN} MIN IDLE OR 5 MIN IN THE BACKGROUND.</p>
+  <p class="flag">THERE IS NO RECOVERY. IF YOU FORGET THE PASSPHRASE, THE DATA AND BACKUPS CANNOT BE OPENED BY ANYONE, INCLUDING YOU. STORE IT IN A PASSWORD MANAGER (E.G. iCLOUD KEYCHAIN / PASSWORDS APP).</p>
+  <form class="f" data-form="setpass"><div class="row"><div><label>NEW PASSPHRASE (10+ CHARACTERS)</label><input type="password" name="p1" autocomplete="new-password" required></div><div><label>REPEAT</label><input type="password" name="p2" autocomplete="new-password" required></div></div>
+  <label><input type="checkbox" name="ack" value="1" style="width:auto"> I UNDERSTAND A FORGOTTEN PASSPHRASE CANNOT BE RECOVERED</label>
+  <div class="btns"><button class="key grn">ENCRYPT MY DATA</button></div></form>`;
+  return `<div class="title"><h1>SECURITY</h1><span class="sub up">ENCRYPTED · AUTO-LOCK AFTER ${AUTOLOCK_MIN} MIN IDLE</span></div>
+  <div class="btns">${btn('LOCK NOW', 'LOCK NOW', 'grn')}</div>
+  ${bar('CHANGE PASSPHRASE')}
+  <form class="f" data-form="setpass"><div class="row"><div><label>CURRENT PASSPHRASE</label><input type="password" name="cur" required autocomplete="current-password"></div><div><label>NEW PASSPHRASE</label><input type="password" name="p1" required autocomplete="new-password"></div><div><label>REPEAT</label><input type="password" name="p2" required autocomplete="new-password"></div></div>
+  <input type="hidden" name="ack" value="1"><div class="btns"><button class="key yel">CHANGE</button></div></form>
+  ${bar('REMOVE ENCRYPTION')}
+  <form class="f" data-form="rmpass"><label>CURRENT PASSPHRASE</label><input type="password" name="cur" required autocomplete="current-password"><div class="btns"><button class="key red">DECRYPT AND REMOVE PASSPHRASE</button></div></form>`;
+};
 SCREENS.NAME = (a, raw) => { S.fund.name = raw.replace(/^\s*NAME\s+/i, '').toUpperCase() || S.fund.name; save(); paintHeader(); return SCREENS.PORT(); };
 
 // ---------- actions with side effects (return false = no navigation) ----------
@@ -595,7 +657,7 @@ const _DATA = SCREENS.DATA;
 SCREENS.DATA = ([sub]) => {
   if (sub === 'BACKUP') { backup(); return false; }
   if (sub === 'ERASE') {
-    if (confirm('ERASE EVERYTHING ON THIS DEVICE? MAKE A BACKUP FIRST.') && confirm('ARE YOU SURE?')) { S = emptyState(); save(); paintHeader(); status('ALL DATA ERASED'); return SCREENS.PORT(); }
+    if (confirm('ERASE EVERYTHING ON THIS DEVICE? MAKE A BACKUP FIRST.') && confirm('ARE YOU SURE?')) { S = emptyState(); Vault.key = null; save(); paintHeader(); status('ALL DATA ERASED'); return SCREENS.PORT(); }
     return false;
   }
   return _DATA();
@@ -668,6 +730,21 @@ const FORMS = {
     const id = o.id.toUpperCase().replace(/\s+/g, '');
     S.benchmarks = S.benchmarks.filter(b => b.id !== id).concat({ id, name: o.name, mix }); return 'BMK';
   },
+  async setpass(f, o) {
+    if (Vault.key) { const rec = await DB.get('vault'); if (rec) await Vault.open(rec, o.cur); }
+    if ((o.p1 || '').length < 10) throw new Error('USE AT LEAST 10 CHARACTERS');
+    if (o.p1 !== o.p2) throw new Error('PASSPHRASES DO NOT MATCH');
+    if (!o.ack) throw new Error('PLEASE TICK THE ACKNOWLEDGEMENT');
+    status('DERIVING KEY…');
+    const salt = crypto.getRandomValues(new Uint8Array(16));
+    Vault.adopt({ key: await Vault.derive(o.p1, salt, Vault.ITER), salt, iter: Vault.ITER });
+    return 'LOCK';
+  },
+  async rmpass(f, o) {
+    const rec = await DB.get('vault'); if (rec) await Vault.open(rec, o.cur);
+    if (!confirm('STORE YOUR DATA UNENCRYPTED ON THIS DEVICE?')) throw new Error('CANCELLED');
+    Vault.key = null; return 'LOCK';
+  },
   settings(f, o) { S.fund.name = o.name.toUpperCase(); S.fund.inception = o.inception; paintHeader(); return 'DATA'; },
 };
 
@@ -675,7 +752,15 @@ const FORMS = {
 function importStatement(j) {
   const list = Array.isArray(j) ? j : j.statements ? j.statements : [j];
   let n = 0;
-  for (const s of list) {
+  const pick = (o, keys) => Object.fromEntries(keys.filter(k => o && o[k] !== undefined).map(k => [k, o[k]]));
+  const H_KEYS = ['ticker', 'name', 'qty', 'price'], T_KEYS = ['id', 'date', 'type', 'ticker', 'qty', 'price', 'amount', 'note'];
+  for (const raw of list) {
+    // Anything not on this list (names, addresses, account numbers…) is discarded, never stored.
+    const s = pick(raw, ['source', 'periodStart', 'periodEnd', 'nav', 'cash', 'opening', 'holdings', 'transactions', 'benchPrices', 'prices']);
+    if (Array.isArray(s.holdings)) s.holdings = s.holdings.map(h => pick(h, H_KEYS));
+    if (Array.isArray(s.transactions)) s.transactions = s.transactions.map(t => pick(t, T_KEYS));
+    if (s.opening) s.opening = { nav: s.opening.nav, holdings: (s.opening.holdings || []).map(h => pick(h, H_KEYS)) };
+    if (typeof s.source === 'string') s.source = s.source.replace(/\d{5,}/g, m => '…' + m.slice(-4)).slice(0, 120);
     if (!s.periodEnd || !Array.isArray(s.holdings) || s.nav == null) throw new Error('INVALID STATEMENT: NEEDS periodEnd, nav, holdings[]');
     s.transactions = (s.transactions || []).map((t, i) => ({ ...t, id: t.id || `${s.periodEnd}-${i}-${t.ticker || t.type}` }));
     if (s.cash == null) s.cash = s.nav - s.holdings.reduce((a, h) => a + h.qty * h.price, 0);
@@ -698,8 +783,9 @@ function download(name, text) {
 }
 async function backup() {
   S.lastBackup = today(); await save();
-  await download(`fund-terminal-backup-${today()}.json`, JSON.stringify(S, null, 1));
-  status('BACKUP CREATED — SAVE IT TO iCLOUD DRIVE'); refresh();
+  const body = Vault.key ? JSON.stringify(await Vault.seal(JSON.stringify(S))) : JSON.stringify(S, null, 1);
+  await download(`fund-terminal-backup-${today()}${Vault.key ? '-encrypted' : ''}.json`, body);
+  status(Vault.key ? 'ENCRYPTED BACKUP CREATED — SAVE IT TO iCLOUD DRIVE' : 'UNENCRYPTED BACKUP CREATED — SET A PASSPHRASE (LOCK) TO ENCRYPT BACKUPS'); refresh();
 }
 async function readFile(file) { return JSON.parse(await file.text()); }
 
@@ -773,9 +859,10 @@ document.addEventListener('click', e => {
 document.addEventListener('submit', async e => {
   e.preventDefault();
   const f = e.target;
+  if (f.id === 'unlock') return;
   if (f.id === 'cmdbar') return go($('#cmd').value);
   const h = FORMS[f.dataset.form]; if (!h) return;
-  try { const next = h(f, formData(f)); await save(); paintHeader(); status('SAVED'); go(next); status('SAVED'); }
+  try { const next = await h(f, formData(f)); await save(); paintHeader(); status('SAVED'); go(next); status('SAVED'); }
   catch (err) { status(err.message, true); }
 });
 document.addEventListener('change', async e => {
@@ -784,19 +871,54 @@ document.addEventListener('change', async e => {
     catch (err) { status('IMPORT FAILED: ' + err.message, true); }
   }
   if (e.target.id === 'f-restore') {
-    try { const j = await readFile(e.target.files[0]); if (!j.schema || !j.positions) throw new Error('NOT A FUND TERMINAL BACKUP');
-      if (!confirm('REPLACE ALL CURRENT DATA WITH THIS BACKUP?')) return; S = Object.assign(emptyState(), j); await save(); paintHeader(); go('PORT'); status('RESTORED'); }
+    try {
+      let j = await readFile(e.target.files[0]), opened = null;
+      if (j.fundTerminalVault) { const pass = $('#restore-pass')?.value; if (!pass) throw new Error('THIS BACKUP IS ENCRYPTED — ENTER ITS PASSPHRASE FIRST'); opened = await Vault.open(j, pass); j = opened.obj; }
+      if (!j.schema || !j.positions) throw new Error('NOT A FUND TERMINAL BACKUP');
+      if (!confirm('REPLACE ALL CURRENT DATA WITH THIS BACKUP?')) return;
+      if (opened) Vault.adopt(opened);
+      S = Object.assign(emptyState(), j); await save(); paintHeader(); go('PORT'); status('RESTORED' + (opened ? ' — DEVICE NOW USES THE BACKUP\'S PASSPHRASE' : '')); }
     catch (err) { status('RESTORE FAILED: ' + err.message, true); }
   }
 });
 document.addEventListener('keydown', e => { if (e.key === 'Escape') go('BACK'); });
 
+const AUTOLOCK_MIN = 15;
+let lastActive = Date.now(), hiddenAt = 0;
+function lockNow() { saveChain.then(() => { S = emptyState(); Vault.key = null; location.replace(location.pathname); }); }
+['pointerdown', 'keydown'].forEach(ev => document.addEventListener(ev, () => lastActive = Date.now(), true));
+setInterval(() => { if (Vault.key && Date.now() - lastActive > AUTOLOCK_MIN * 60e3) lockNow(); }, 30000);
+document.addEventListener('visibilitychange', () => {
+  document.body.classList.toggle('veil', document.hidden && !!Vault.key);   // hide figures in the app switcher
+  if (document.hidden) hiddenAt = Date.now();
+  else if (Vault.key && hiddenAt && Date.now() - hiddenAt > 5 * 60e3) lockNow();
+});
+function lockScreen(rec) {
+  LOCKED = true;
+  $('#fundname').textContent = ''; $('#ticker-tape').textContent = '';
+  $('#main').innerHTML = `<div class="title"><h1>TERMINAL LOCKED</h1><span class="sub">DATA ON THIS DEVICE IS ENCRYPTED</span></div>
+  <form class="f" id="unlock"><label>PASSPHRASE</label><input type="password" name="pass" autocomplete="current-password" autofocus required>
+  <div class="btns"><button class="key grn">UNLOCK</button></div></form>`;
+  $('#unlock').addEventListener('submit', async e => {
+    e.preventDefault(); e.stopPropagation(); status('UNLOCKING…');
+    try { const r = await Vault.open(rec, new FormData(e.target).get('pass')); Vault.adopt(r); S = Object.assign(emptyState(), r.obj); LOCKED = false; boot(); }
+    catch (err) { status(err.message, true); }
+  });
+}
 (async function init() {
-  try { const st = await DB.get('state'); if (st) S = Object.assign(emptyState(), st); } catch (e) { status('STORAGE UNAVAILABLE: ' + e.message, true); }
   if (navigator.storage?.persist) navigator.storage.persist();
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => {});
-  paintHeader(); tick(); setInterval(tick, 1000);
+  tick(); setInterval(tick, 1000);
+  try {
+    const rec = await DB.get('vault');
+    if (rec) return lockScreen(rec);
+    const st = await DB.get('state'); if (st) S = Object.assign(emptyState(), typeof st === 'string' ? JSON.parse(st) : st);
+  } catch (e) { status('STORAGE UNAVAILABLE: ' + e.message, true); }
+  boot();
+})();
+async function boot() {
+  paintHeader(); status('');
   go(location.hash ? decodeURIComponent(location.hash.slice(1)) : 'PORT');
   await pullFeeds(); paintHeader();
   if (S.lastBackup && days(S.lastBackup, today()) > 14 && tickers().length) status('REMINDER: LAST BACKUP WAS ' + S.lastBackup + ' — DATA > BACKUP NOW');
-})();
+}
