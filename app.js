@@ -411,6 +411,8 @@ const hist = [];
 let current = 'PORT';
 function status(m, err) { const el = $('#status'); el.textContent = m || ''; el.className = err ? 'err' : ''; }
 function go(raw, push = true) {
+  raw = String(raw || '').trim().replace(/^\/+\s*/, '');
+  hideSuggest();
   if (LOCKED) return status('LOCKED — ENTER PASSPHRASE', true);
   const parts = String(raw || '').trim().toUpperCase().split(/\s+/).filter(Boolean);
   if (!parts.length) return;
@@ -430,7 +432,7 @@ function go(raw, push = true) {
     current = key;
     if (push && hist[hist.length - 1] !== key) hist.push(key);
     if (hist.length > 60) hist.shift();
-    $('#cmd').value = '';
+    $('#cmd').value = ''; $('#cmd').blur();
     status('');
     const first = $('#main [autofocus]'); if (first && !('ontouchstart' in window)) first.focus();
   } catch (e) { console.error(e); status('ERROR: ' + e.message, true); }
@@ -479,7 +481,8 @@ DATA
   NAME MY CAPITAL      Rename the fund
   DEMO                 Load sample data (only when empty)
 
-KEYS: GO / ENTER runs · BACK (red) returns · tap any cyan text or row to open it`)}</pre>`;
+KEYS: press / anywhere (or tap the / key) to start a command · suggestions appear as you type
+      ↑↓ choose · TAB completes · ENTER runs · ESC closes · BACK (red) returns · tap any cyan text or row to open it`)}</pre>`;
 
 SCREENS.PORT = () => {
   const ls = latestStatement(), H = history(), lastP = H[H.length - 1];
@@ -1277,7 +1280,13 @@ document.addEventListener('submit', async e => {
   e.preventDefault();
   const f = e.target;
   if (f.id === 'unlock') return;
-  if (f.id === 'cmdbar') return go($('#cmd').value);
+  if (f.id === 'cmdbar') {
+    const val = $('#cmd').value, [first, second] = val.replace(/^\/+/, '').trim().toUpperCase().split(/\s+/);
+    const complete = FUNCS.includes(first) || (S.positions[first] && (!second || FUNCS.includes(second)));
+    const pick = SG.sel >= 0 ? SG.items[SG.sel] : (!complete && SG.items[0]);   // partial word -> top suggestion
+    if (!first && !pick) return hideSuggest();
+    return go(pick ? pick[0] : val);
+  }
   const h = FORMS[f.dataset.form]; if (!h) return;
   try { const next = await h(f, formData(f)); if (!h.noSave) await save(); paintHeader(); const msg = h.noSave ? $('#status').textContent : 'SAVED'; status(msg); go(next); status(msg); }
   catch (err) { status(err.message, true); }
@@ -1298,7 +1307,52 @@ document.addEventListener('change', async e => {
     catch (err) { status('RESTORE FAILED: ' + err.message, true); }
   }
 });
-document.addEventListener('keydown', e => { if (e.key === 'Escape') go('BACK'); });
+// ---------- slash commands ----------
+const CMDS = [['PORT', 'Portfolio overview'], ['PERF', 'Performance & contribution by statement'], ['DECS', 'Decision ledger'], ['CATS', 'Catalyst tracker'],
+  ['EVTS', 'Calendar: earnings + catalysts'], ['JRNL', 'Strategy journal'], ['CNST', 'Consistency scorecard'], ['TRIAGE', 'Classify unclassified positions'],
+  ['QUICK', 'Quick-add a position (one line)'], ['NEW', 'Full underwriting memo'], ['BMK', 'Benchmarks'], ['DATA', 'Import statements, backup, settings'],
+  ['SYNC', 'Sync across devices'], ['LOCK', 'Passphrase & lock'], ['HELP', 'Every command']];
+const TICKER_FUNCS = [['POS', 'Position page'], ['EDIT', 'Revise thesis'], ['THES', 'Thesis history'], ['RVW', 'Thesis review'], ['CAT', 'Catalyst checklist'],
+  ['EARN', 'Earnings prep / debrief'], ['QUICK', 'Quick note'], ['STAT', 'Status & coverage']];
+const SG = { items: [], sel: -1 };
+function suggestions(q) {
+  q = q.replace(/^\/+/, '').toUpperCase().replace(/^\s+/, '');
+  const parts = q.split(/\s+/), w = parts[0] || '', out = [];
+  if (parts.length >= 2 && S.positions[w]) { for (const [f, d] of TICKER_FUNCS) if (f.startsWith(parts[1] || '')) out.push([w + ' ' + f, d]); return out; }
+  if (parts.length >= 2) return out;
+  for (const [c, d] of CMDS) if (c.startsWith(w)) out.push([c, d]);
+  if (w) for (const t of tickers()) if (t.startsWith(w)) out.push([t, (S.positions[t].name || 'POSITION') + ' — add a space for actions']);
+  return out.slice(0, 12);
+}
+function showSuggest() {
+  const el = $('#suggest'), v = $('#cmd').value;
+  SG.items = LOCKED ? [] : suggestions(v);
+  if (SG.sel >= SG.items.length) SG.sel = SG.items.length - 1;
+  if (!SG.items.length) { el.hidden = true; return; }
+  el.innerHTML = SG.items.map(([c, d], i) => `<div class="sg ${i === SG.sel ? 'on' : ''}" role="option" data-cmd="${esc(c)}"><span class="c1">/${esc(c)}</span><span class="d">${esc(d)}</span></div>`).join('')
+    + '<div class="sg hint"><span class="d">↑↓ CHOOSE · TAB COMPLETE · ENTER RUN · ESC CLOSE</span></div>';
+  el.hidden = false;
+  el.querySelector('.sg.on')?.scrollIntoView({ block: 'nearest' });
+}
+function hideSuggest() { const el = $('#suggest'); if (el) el.hidden = true; SG.sel = -1; }
+function openCommand() { if (LOCKED) return; const c = $('#cmd'); c.value = '/'; c.focus(); SG.sel = -1; showSuggest(); }
+$('#suggest').addEventListener('pointerdown', e => e.preventDefault());   // keep focus so the tap lands
+$('#slashkey').addEventListener('click', openCommand);
+$('#cmd').addEventListener('input', () => { SG.sel = -1; showSuggest(); });
+$('#cmd').addEventListener('focus', () => { if (!$('#cmd').value) $('#cmd').value = '/'; showSuggest(); });
+$('#cmd').addEventListener('blur', () => { setTimeout(() => { if (document.activeElement !== $('#cmd')) { hideSuggest(); if ($('#cmd').value === '/') $('#cmd').value = ''; } }, 120); });
+$('#cmd').addEventListener('keydown', e => {
+  const n = SG.items.length;
+  if (e.key === 'ArrowDown' && n) { e.preventDefault(); SG.sel = (SG.sel + 1) % n; showSuggest(); }
+  else if (e.key === 'ArrowUp' && n) { e.preventDefault(); SG.sel = (SG.sel - 1 + n) % n; showSuggest(); }
+  else if (e.key === 'Tab' && n) { e.preventDefault(); const pick = SG.items[Math.max(SG.sel, 0)][0]; $('#cmd').value = '/' + pick + (S.positions[pick] ? ' ' : ''); SG.sel = -1; showSuggest(); }
+  else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); $('#cmd').value = ''; hideSuggest(); $('#cmd').blur(); }
+});
+document.addEventListener('keydown', e => {
+  const a = document.activeElement, typing = a && (/INPUT|TEXTAREA|SELECT/.test(a.tagName) || a.isContentEditable);
+  if (e.key === '/' && !typing && !e.metaKey && !e.ctrlKey && !e.altKey) { e.preventDefault(); openCommand(); return; }
+  if (e.key === 'Escape' && !typing) go('BACK');
+});
 
 const AUTOLOCK_MIN = 15;
 let lastActive = Date.now(), hiddenAt = 0;

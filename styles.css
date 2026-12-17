@@ -17,7 +17,7 @@ button,input,select,textarea{font-family:var(--font);font-size:14px}
 #clock{color:var(--white)}
 
 /* command line */
-#cmdbar{display:flex;align-items:center;gap:6px;padding:6px 8px;background:#0b0b0b;border-bottom:1px solid var(--amber-dim)}
+#cmdbar{position:relative;display:flex;align-items:center;gap:6px;padding:6px 8px;background:#0b0b0b;border-bottom:1px solid var(--amber-dim)}
 .prompt{color:var(--yellow);font-weight:bold}
 #cmd{flex:1;background:#000;border:1px solid var(--amber-dim);color:var(--yellow);padding:8px;text-transform:uppercase;outline:none;border-radius:0}
 #cmd:focus{border-color:var(--yellow)}
@@ -107,3 +107,14 @@ pre.help{color:var(--white);white-space:pre-wrap;line-height:1.45}
 .cal .ev.cat{background:#3d1f5c;color:#e6d4ff}
 .cal .ev.cat.od{background:#7a1010;color:#fff}
 .ev.cat{background:#3d1f5c;color:#e6d4ff}
+
+/* slash commands */
+.slashkey{background:var(--yellow);color:#000;border:none;font-weight:bold;font-size:18px;width:38px;height:36px;border-radius:2px;cursor:pointer;
+  box-shadow:inset -2px -2px 0 rgba(0,0,0,.35), inset 2px 2px 0 rgba(255,255,255,.35)}
+#suggest{position:absolute;left:8px;right:8px;top:100%;z-index:50;background:#0b0b0b;border:1px solid var(--yellow);max-height:55vh;overflow:auto;box-shadow:0 8px 24px rgba(0,0,0,.7)}
+#suggest[hidden]{display:none}
+.sg{display:flex;gap:16px;padding:9px 12px;cursor:pointer;border-bottom:1px solid #1a1a1a}
+.sg .c1{color:var(--yellow);min-width:150px;font-weight:bold}
+.sg .d{color:var(--grey)}
+.sg.on,.sg:hover{background:var(--amber)} .sg.on .c1,.sg.on .d,.sg:hover .c1,.sg:hover .d{color:#000}
+.sg.hint{cursor:default;background:#050505!important;font-size:11px} .sg.hint .d{color:var(--amber-dim)!important}

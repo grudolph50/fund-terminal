@@ -27,8 +27,9 @@
     <div id="clock"></div>
   </header>
   <form id="cmdbar" autocomplete="off">
-    <span class="prompt">&gt;</span>
-    <input id="cmd" type="text" autocapitalize="characters" autocorrect="off" spellcheck="false" placeholder="TYPE A COMMAND (HELP) AND PRESS GO">
+    <button type="button" class="slashkey" id="slashkey" aria-label="Start a command">/</button>
+    <input id="cmd" type="text" autocapitalize="characters" autocorrect="off" autocomplete="off" spellcheck="false" placeholder="PRESS / FOR COMMANDS — OR TAP HERE" aria-autocomplete="list" aria-controls="suggest">
+    <div id="suggest" role="listbox" hidden></div>
     <button type="submit" class="key go">GO</button>
   </form>
   <div id="status"></div>
