@@ -31,7 +31,7 @@ jobs:
         run: bash scripts/check-no-personal-data.sh --all
       - name: Commit if changed
         run: |
-          git add data/prices.json data/earnings.json 2>/dev/null || true
+          for f in data/prices.json data/earnings.json; do [ -f "$f" ] && git add "$f"; done
           if git diff --cached --quiet; then echo "no change"; exit 0; fi
           git -c user.name="fund-terminal-feed" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" commit -m "data: nightly feed $(date -u +%F)"
           for i in 1 2 3; do git pull --rebase -q && git push && exit 0; sleep 5; done; exit 1

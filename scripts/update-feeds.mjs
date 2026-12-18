@@ -79,13 +79,21 @@ async function fred(id) {
 }
 
 // CNBC chart API: keyless, answers from GitHub Actions. Daily closes (price-only for ETFs).
-async function cnbc(sym) {
-  const r = await get(`https://ts-api.cnbc.com/harmony/app/charts/5Y.json?symbol=${encodeURIComponent(sym)}`, 'cnbc');
+async function cnbcRange(sym, range) {
+  const r = await get(`https://ts-api.cnbc.com/harmony/app/charts/${range}.json?symbol=${encodeURIComponent(sym)}`, 'cnbc');
   const j = r && r.ok ? await r.json().catch(() => null) : null;
   const bars = j?.barData?.priceBars; if (!Array.isArray(bars) || !bars.length) return null;
   const out = {};
   for (const b of bars) { const d = String(b.tradeTime || ''); const day = d.slice(0, 4) + '-' + d.slice(4, 6) + '-' + d.slice(6, 8); if (day >= FROM && isFinite(+b.close)) out[day] = +(+b.close).toFixed(4); }
   return Object.keys(out).length ? out : null;
+}
+// 5Y comes back weekly, 1Y daily: weekly bars fill older dates, daily bars override for the last year.
+async function cnbc(sym) {
+  const wk = await cnbcRange(sym, '5Y'), dy = await cnbcRange(sym, '1Y');
+  if (!wk && !dy) return null;
+  const out = { ...(wk || {}) };
+  if (dy) { const first = Object.keys(dy).sort()[0]; for (const k of Object.keys(out)) if (k >= first) delete out[k]; Object.assign(out, dy); }
+  return Object.fromEntries(Object.entries(out).sort());
 }
 // Total-return indexes (dividends reinvested) — preferred over price-only ETF closes for the S&P 500.
 const TR_INDEX = { 'TR:SP500': '.SPXTR' };
