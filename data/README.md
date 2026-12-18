@@ -8,3 +8,5 @@ Written nightly by the `data-feed` GitHub Action (`scripts/update-feeds.mjs`). T
   Daily dividend-adjusted closes (total return) since 2025-01-01 for a **fixed** list of benchmark ETFs (broad US, style, international, bonds, gold, sectors). See `BENCH` in the script.
 
 Privacy rule: these lists are never generated from your positions. To add a benchmark component, add it to `BENCH` by hand.
+- `quotes.json` — `{ "updated": "...", "asOf": "2026-12-17", "closes": { "AAPL": 231.4, ... } }`
+  Latest close for **every US-listed stock and ETF** (from the exchanges' public symbol directories). The app keeps only the tickers your fund has held or traded, on your device, so exits and trims keep getting scored after they leave your statements.

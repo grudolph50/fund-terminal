@@ -420,6 +420,20 @@ async function pullFeeds() {
       feedInfo.prices = j.updated || ''; if (Object.keys(S.benchPrices).length !== before) feedInfo.changed = true;
     }
   } catch (e) { }
+  try {
+    // Whole-market closes: keep only tickers this fund has held or traded (filtered here, on the device).
+    const r = await fetch('data/quotes.json', { cache: 'no-store' });
+    if (r.ok) {
+      const j = await r.json(), d = j.asOf, want = new Set([...tickers(), ...S.statements.flatMap(s => (s.transactions || []).map(t => t.ticker).filter(Boolean))]);
+      let n = 0;
+      for (const t of want) {
+        const px = j.closes?.[t] ?? j.closes?.[t.replace('/', '.')];
+        if (px == null || !d) continue;
+        const ser = S.benchPrices[t] ||= {}; if (ser[d] !== px) { ser[d] = px; n++; }
+      }
+      feedInfo.quotes = d; if (n) feedInfo.changed = true;
+    }
+  } catch (e) { }
   feedInfo.at = Date.now();
   if (msg.length) { await save(); status(msg.join(' · ')); }
   // redraw screens that show benchmark/earnings data once the feed has arrived
@@ -1103,7 +1117,7 @@ SCREENS.DECS = () => {
     return `<tr><td>${act(a)} ${a}</td><td class="n">${g.n}</td><td class="n">${g.scored ? Math.round(g.good / g.scored * 100) + '%' : '—'}</td><td class="n ${cls(avg)}">${pct(avg, 1)}</td><td class="n ${cls(g.impact)}">${fmt$(g.impact)}</td></tr>`; }).join('')}</table>
   ${bar('ALL DECISIONS', 'TAP A ROW TO RECORD WHY')}
   ${ds.length ? decTable(ds, false) : '<p class="muted">NO TRADES YET — IMPORT A STATEMENT IN DATA.</p>'}
-  <p class="muted">$ IMPACT = SHARES × (LAST MARK − TRADE PRICE), SIGN-FLIPPED FOR SELLS. EXITED NAMES ARE SCORED WITH PRICES FROM THE NIGHTLY FEED.</p>`;
+  <p class="muted">$ IMPACT = SHARES × (LAST MARK − TRADE PRICE), SIGN-FLIPPED FOR SELLS. LAST MARK = LATEST NIGHTLY CLOSE${feedInfo.quotes ? ' (' + feedInfo.quotes + ')' : ''}, SO EXITS AND TRIMS KEEP BEING SCORED AFTER THE STOCK LEAVES YOUR STATEMENTS.</p>`;
 };
 const QUICK_REASONS = ['THESIS PLAYING OUT', 'THESIS WEAKENING', 'VALUATION', 'REBALANCE / SIZING', 'NEW CAPITAL', 'NEED CASH', 'TAX', 'RISK REDUCTION'];
 SCREENS.WHY = ([id, ...rest]) => {
@@ -1565,7 +1579,7 @@ document.addEventListener('submit', async e => {
 });
 document.addEventListener('change', async e => {
   if (e.target.id === 'f-import') {
-    try { let n = 0; for (const file of e.target.files) n += importStatement(await readFile(file)); await save(); paintHeader(); go('PERF'); status(n + ' STATEMENT(S) IMPORTED — CHECK DECS FOR TRADES THAT NEED A RATIONALE'); }
+    try { let n = 0; for (const file of e.target.files) n += importStatement(await readFile(file)); await save(); paintHeader(); go('PERF'); status(n + ' STATEMENT(S) IMPORTED — CHECK DECS FOR TRADES THAT NEED A RATIONALE'); pullFeeds().then(() => { save(); paintHeader(); }); }
     catch (err) { status('IMPORT FAILED: ' + err.message, true); }
   }
   if (e.target.id === 'f-restore') {
@@ -1575,7 +1589,7 @@ document.addEventListener('change', async e => {
       if (!j.schema || !j.positions) throw new Error('NOT A FUND TERMINAL BACKUP');
       if (!confirm('REPLACE ALL CURRENT DATA WITH THIS BACKUP?')) return;
       if (opened) { Vault.adopt(opened); await Sync.saveConf(); }
-      S = Object.assign(emptyState(), j); migrate(); await save(); paintHeader(); go('PORT'); status('RESTORED' + (opened ? ' — DEVICE NOW USES THE BACKUP\'S PASSPHRASE' : '')); }
+      S = Object.assign(emptyState(), j); migrate(); await save(); paintHeader(); go('PORT'); status('RESTORED' + (opened ? ' — DEVICE NOW USES THE BACKUP\'S PASSPHRASE' : '')); pullFeeds().then(paintHeader); }
     catch (err) { status('RESTORE FAILED: ' + err.message, true); }
   }
 });
