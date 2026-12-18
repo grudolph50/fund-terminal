@@ -17,7 +17,14 @@ jobs:
       - uses: actions/checkout@v4
       - uses: actions/setup-node@v4
         with: { node-version: '20' }
-      - run: node scripts/update-feeds.mjs
+      - name: Benchmark prices
+        run: node scripts/update-feeds.mjs prices
+        timeout-minutes: 10
+        continue-on-error: true
+      - name: Earnings calendar
+        run: node scripts/update-feeds.mjs earnings
+        timeout-minutes: 8
+        continue-on-error: true
       - name: Privacy check
         run: bash scripts/check-no-personal-data.sh --all
       - name: Commit if changed

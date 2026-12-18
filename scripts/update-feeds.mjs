@@ -21,18 +21,26 @@ const sleep = ms => new Promise(r => setTimeout(r, ms));
 const ymd = d => d.toISOString().slice(0, 10);
 
 async function readJson(path, fallback) { try { return JSON.parse(await readFile(path, 'utf8')); } catch { return fallback; } }
-async function get(url, tries = 3) {
+const dead = {};   // source -> consecutive failures; after 3 the source is skipped for this run
+async function get(url, src, tries = 2) {
+  if ((dead[src] || 0) >= 3) return null;
   for (let i = 0; i < tries; i++) {
-    try { const r = await fetch(url, { headers: UA, signal: AbortSignal.timeout(20000) }); if (r.ok) return r; if (r.status < 500 && r.status !== 429) return r; } catch { }
-    await sleep(1500 * (i + 1));
+    try {
+      const r = await fetch(url, { headers: UA, signal: AbortSignal.timeout(10000) });
+      if (r.ok) { dead[src] = 0; return r; }
+      console.log(`  ${src} HTTP ${r.status}`);
+      if (r.status < 500 && r.status !== 429) break;
+    } catch (e) { console.log(`  ${src} ${e.name}: ${e.message}`.slice(0, 160)); }
+    await sleep(1000 * (i + 1));
   }
+  dead[src] = (dead[src] || 0) + 1;
   return null;
 }
 
 async function yahoo(t) {
   const p1 = Math.floor(Date.parse(FROM) / 1000), p2 = Math.floor(Date.now() / 1000) + 86400;
   for (const host of ['query1', 'query2']) {
-    const r = await get(`https://${host}.finance.yahoo.com/v8/finance/chart/${t}?period1=${p1}&period2=${p2}&interval=1d&events=div,split`);
+    const r = await get(`https://${host}.finance.yahoo.com/v8/finance/chart/${t}?period1=${p1}&period2=${p2}&interval=1d&events=div,split`, 'yahoo-' + host);
     if (!r || !r.ok) continue;
     const j = await r.json().catch(() => null); const res = j?.chart?.result?.[0];
     const ts = res?.timestamp, adj = res?.indicators?.adjclose?.[0]?.adjclose || res?.indicators?.quote?.[0]?.close;
@@ -44,7 +52,7 @@ async function yahoo(t) {
   return null;
 }
 async function stooq(t) {   // fallback: unadjusted closes
-  const r = await get(`https://stooq.com/q/d/l/?s=${t.toLowerCase()}.us&i=d&d1=${FROM.replace(/-/g, '')}`);
+  const r = await get(`https://stooq.com/q/d/l/?s=${t.toLowerCase()}.us&i=d&d1=${FROM.replace(/-/g, '')}`, 'stooq');
   if (!r || !r.ok) return null;
   const lines = (await r.text()).trim().split('\n'); if (!/^Date,/.test(lines[0] || '')) return null;
   const out = {}; for (const l of lines.slice(1)) { const c = l.split(','); if (c[4] && isFinite(+c[4])) out[c[0]] = +c[4]; }
@@ -71,7 +79,7 @@ async function earnings() {
   let okDays = 0;
   for (let d = 0; d <= 97; d++) {
     const day = new Date(start + d * 864e5), wd = day.getUTCDay(); if (wd === 0 || wd === 6) continue;
-    const r = await get(`https://api.nasdaq.com/api/calendar/earnings?date=${ymd(day)}`);
+    const r = await get(`https://api.nasdaq.com/api/calendar/earnings?date=${ymd(day)}`, 'nasdaq');
     const j = r && r.ok ? await r.json().catch(() => null) : null;
     if (j?.data !== undefined) okDays++;
     if (d % 10 === 0) console.log('earnings', ymd(day), r ? r.status : 'no response', (j?.data?.rows || []).length);
@@ -93,5 +101,6 @@ async function earnings() {
   await writeFile('data/earnings.json', JSON.stringify({ updated: ymd(new Date()), source: 'whole-market calendar', events }) + '\n');
 }
 
-await prices();
-await earnings();
+const which = process.argv[2] || 'all';
+if (which !== 'earnings') await prices();
+if (which !== 'prices') await earnings();
