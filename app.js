@@ -21,7 +21,7 @@ const cls = v => v == null || !isFinite(v) || Math.abs(v) < 1e-12 ? '' : v > 0 ?
 const conv = n => n ? '■'.repeat(n) + '□'.repeat(5 - n) : '—';
 const SHORT = { INTACT: 'INTACT', STRENGTHENED: 'STRONG', WEAKENED: 'WEAK', BROKEN: 'BROKEN' };
 const ACT_CODE = { INITIATE: 'I', ADD: 'A', TRIM: 'T', EXIT: 'X' };
-const FUNCS = ['HELP', 'PORT', 'POS', 'NEW', 'EDIT', 'THES', 'RVW', 'JRNL', 'EVTS', 'EARN', 'PERF', 'DECS', 'WHY', 'BMK', 'CNST', 'DATA', 'BACK', 'NAME', 'DEMO', 'STAT', 'LOCK', 'QUICK', 'TRIAGE', 'SYNC', 'CAT', 'CATS'];
+const FUNCS = ['HELP', 'CASH', 'PORT', 'POS', 'NEW', 'EDIT', 'THES', 'RVW', 'JRNL', 'EVTS', 'EARN', 'PERF', 'DECS', 'WHY', 'BMK', 'CNST', 'DATA', 'BACK', 'NAME', 'DEMO', 'STAT', 'LOCK', 'QUICK', 'TRIAGE', 'SYNC', 'CAT', 'CATS'];
 
 // ---------- storage ----------
 const DB = {
@@ -312,9 +312,12 @@ function latestMark(t) {
   return p == null ? null : { date: bd, price: p };
 }
 // When an ETF's own prices are unavailable, an index level stands in (price-only: excludes dividends).
-const BENCH_PROXY = { SPY: 'FRED:SP500', VOO: 'FRED:SP500', IVV: 'FRED:SP500' };
-const benchSeries = t => S.benchPrices[t] || S.prices[t] || (BENCH_PROXY[t] && S.benchPrices[BENCH_PROXY[t]]) || null;
-const usesProxy = b => b.mix.some(c => !S.benchPrices[c.ticker] && !S.prices[c.ticker] && BENCH_PROXY[c.ticker] && S.benchPrices[BENCH_PROXY[c.ticker]]);
+// S&P 500 trackers use the S&P 500 total-return index when the feed has it (dividends included, like the fund's
+// own returns); otherwise the ETF's own closes, then a price-only index as a last resort.
+const TR_FOR = { SPY: 'TR:SP500', VOO: 'TR:SP500', IVV: 'TR:SP500' }, PX_PROXY = { SPY: 'FRED:SP500', VOO: 'FRED:SP500', IVV: 'FRED:SP500' };
+const benchSeries = t => (TR_FOR[t] && S.benchPrices[TR_FOR[t]]) || S.benchPrices[t] || S.prices[t] || (PX_PROXY[t] && S.benchPrices[PX_PROXY[t]]) || null;
+const usesProxy = b => b.mix.some(c => !(TR_FOR[c.ticker] && S.benchPrices[TR_FOR[c.ticker]]) && !S.benchPrices[c.ticker] && !S.prices[c.ticker] && PX_PROXY[c.ticker] && S.benchPrices[PX_PROXY[c.ticker]]);
+const benchIsTR = b => b.mix.every(c => TR_FOR[c.ticker] && S.benchPrices[TR_FOR[c.ticker]]);
 function benchReturn(b, start, end) {
   if (!b) return null;
   let r = 0;
@@ -464,6 +467,7 @@ SCREENS.HELP = () => `
 <pre class="help">${esc(`FUND
   PORT                 Fund overview: positions, conviction, weights, reviews
   PERF                 Returns vs benchmark + contribution by position, every statement
+  CASH                 Cash flow by statement, dividend yield and income by holding
   PERF 2026-11-30      Detail for one statement period
   DECS                 Decision ledger: every INITIATE / ADD / TRIM / EXIT, scored to date
   CNST                 Consistency scorecard
@@ -496,6 +500,47 @@ DATA
 KEYS: press / anywhere (or tap the / key) to start a command · suggestions appear as you type
       ↑↓ choose · TAB completes · ENTER runs · ESC closes · BACK (red) returns · tap any cyan text or row to open it`)}</pre>`;
 
+// ---------- INCOME & CASH FLOW ----------
+// Trailing-12-month dividends per share for each current holding.
+//  1) 'dps' supplied with the statement (computed by Claude from a full year of activity) → TTM
+//  2) otherwise: dividends seen in loaded statements ÷ shares held, annualized if < ~10 months of history → EST
+function incomeModel() {
+  const ls = latestStatement(); if (!ls) return null;
+  const H = history(), win = H.filter(p => days(p.end, ls.periodEnd) < 365);
+  const span = win.length ? days(win[0].start, ls.periodEnd) : 0;
+  const rows = ls.holdings.map(h => {
+    let dps = null, basis = '';
+    if (h.dpsBasis === 'NO DATA') { basis = ''; }
+    else if (h.dps != null) { dps = h.dps; basis = h.dpsBasis === 'EST' ? 'EST' : 'TTM'; }
+    else if (win.length) {
+      let ps = 0, seen = false;
+      for (const p of win) { const r = p.rows.find(x => x.ticker === h.ticker); if (!r) continue; seen = true; const q = r.qty0 || r.qty1; if (r.income && q) ps += r.income / q; }
+      if (seen) { dps = span >= 300 ? ps : ps * 365 / Math.max(span, 1); basis = span >= 300 ? 'TTM' : 'EST'; }
+    }
+    const mv = h.qty * h.price;
+    return { ticker: h.ticker, type: h.type, qty: h.qty, price: h.price, mv, dps, basis, yld: dps != null && h.price ? dps / h.price : null, income: dps != null ? dps * h.qty : null };
+  }).sort((a, b) => (b.income || 0) - (a.income || 0));
+  const income = rows.reduce((a, r) => a + (r.income || 0), 0), invested = rows.reduce((a, r) => a + r.mv, 0);
+  const received = H.reduce((a, p) => a + p.rows.reduce((x, r) => x + (r.income || 0), 0), 0);
+  return { asOf: ls.periodEnd, rows, income, yld: ls.nav ? income / ls.nav : null, yldInvested: invested ? income / invested : null,
+    payers: rows.filter(r => r.dps > 0).length, est: rows.some(r => r.basis === 'EST'), received, since: H[0]?.start };
+}
+function cashFlows() {
+  const st = statementsSorted();
+  return st.map((s, i) => {
+    const f = { end: s.periodEnd, start: i ? st[i - 1].periodEnd : s.periodStart, open: i ? st[i - 1].cash : null, close: s.cash, dep: 0, wd: 0, div: 0, int: 0, fee: 0, buy: 0, sell: 0 };
+    for (const t of s.transactions || []) {
+      const a = Math.abs(t.amount || 0);
+      if (t.type === 'DEP') f.dep += a; else if (t.type === 'WD') f.wd += a; else if (t.type === 'DIV') f.div += t.amount || 0;
+      else if (t.type === 'INT') f.int += t.amount || 0; else if (t.type === 'FEE') f.fee -= a; else if (t.type === 'BUY') f.buy -= a; else if (t.type === 'SELL') f.sell += a;
+    }
+    f.net = f.dep - f.wd + f.div + f.int + f.fee + f.buy + f.sell;
+    f.other = f.open == null ? null : f.close - f.open - f.net;
+    f.baseline = !i;
+    return f;
+  });
+}
+
 SCREENS.PORT = () => {
   const ls = latestStatement(), H = history(), lastP = H[H.length - 1];
   const held = {}; (ls?.holdings || []).forEach(h => held[h.ticker] = h);
@@ -504,10 +549,12 @@ SCREENS.PORT = () => {
   const ytd = chain(H.filter(p => p.end >= ytdStart).map(p => p.ret));
   const ytdB = chain(H.filter(p => p.end >= ytdStart).map(p => p.bench));
   const order = { ACTIVE: 0, WATCH: 1, CLOSED: 2 };
-  const ts = tickers().sort((a, b) => (order[S.positions[a].status] - order[S.positions[b].status]) || ((held[b]?.mv || 0) - (held[a]?.mv || 0)) || a.localeCompare(b));
+  const ts = tickers().sort((a, b) => (order[S.positions[a].status] - order[S.positions[b].status]) || (((held[b]?.qty || 0) * (held[b]?.price || 0)) - ((held[a]?.qty || 0) * (held[a]?.price || 0))) || a.localeCompare(b));
+  const IM = incomeModel();
   const rows = ts.map(t => {
     const p = S.positions[t], th = currentThesis(t), rv = lastReview(t), ne = nextEarn(t), h = held[t];
     const aw = h && ls.nav ? (h.qty * h.price) / ls.nav : null;
+    const inc = IM?.rows.find(r => r.ticker === t);
     const stale = !rv || days(rv.date, today()) > 90;
     return `<tr data-cmd="${t} POS">
       <td class="y">${t}${S.catalysts.some(c => c.ticker === t && isOverdue(c)) ? ' <span class="flag" title="CATALYST OVERDUE">!</span>' : ''}</td><td>${esc(p.name || '')}</td><td class="muted">${p.status}</td>
@@ -515,6 +562,7 @@ SCREENS.PORT = () => {
       <td class="n">${th?.targetWeight != null ? th.targetWeight.toFixed(1) + '%' : '—'}</td>
       <td class="n">${aw != null ? (aw * 100).toFixed(1) + '%' : '—'}</td>
       <td class="n ${cls(cum[t])}">${cum[t] != null ? bps(cum[t]) : '—'}</td>
+      <td class="n">${inc && inc.yld != null ? (inc.yld * 100).toFixed(2) + '%' : '—'}</td>
       <td>${tierBadge(t)}${strict(t) && !th ? ' <span class="flag">NO THESIS</span>' : ''}</td>
       <td>${rv ? `<span class="verdict ${rv.verdict}">${SHORT[rv.verdict]}</span> <span class="${reviewDue(t) ? 'flag' : 'muted'}">${rv.date}</span>` : reviewDue(t) ? '<span class="flag">DUE</span>' : '<span class="muted">—</span>'}</td>
       <td>${ne ? `<span class="c">${ne.date}</span> <span class="muted">${ne.time || ''}</span>` : '—'}</td></tr>`;
@@ -530,10 +578,14 @@ SCREENS.PORT = () => {
     return stat('<span class="link" data-cmd="CATS">CATALYSTS</span>', n ? `<span class="dn link" data-cmd="CATS">${n} OVERDUE</span>` : nx ? `<span class="link" data-cmd="CAT ${nx.id}">${nx.ticker} ${whenLabel(nx)}</span>` : '—'); })()}
   ${stat('ACTIVE / WATCH', ts.filter(t => S.positions[t].status === 'ACTIVE').length + ' / ' + ts.filter(t => S.positions[t].status === 'WATCH').length)}
   ${stat('CASH', ls ? fmt$(ls.cash) : '—')}
+  ${(() => { const I = incomeModel(); return I ? stat('<span class="link" data-cmd="CASH">DIV YIELD' + (I.est ? ' (EST)' : '') + '</span>', `<span class="link" data-cmd="CASH">${pct(I.yld, 2).replace('+', '')}</span>`) + stat('EST. ANNUAL INCOME', fmt$(I.income)) : ''; })()}
 </div>
+${(() => { const F = cashFlows().filter(f => !f.baseline); if (!F.length) return '';
+  const T = k => F.reduce((a, f) => a + f[k], 0);
+  return `${bar('CASH FLOW SINCE ' + F[0].start, btn('DETAIL', 'CASH'))}<div class="stats">${stat('MONEY ADDED', fmt$(T('dep')))}${stat('WITHDRAWN', fmt$(T('wd')))}${stat('DIVIDENDS', fmt$(T('div'), 2), 'up')}${stat('INTEREST', fmt$(T('int'), 2))}${stat('FEES', fmt$(T('fee'), 2), T('fee') < 0 ? 'dn' : '')}${stat('BOUGHT', fmt$(-T('buy')))}${stat('SOLD', fmt$(T('sell')))}</div>`; })()}
 ${(() => { const u = ts.filter(t => tierOf(t) === 'UNCOVERED' && S.positions[t].status === 'ACTIVE').length; return u ? `<p class="c">${u} POSITION${u > 1 ? 'S' : ''} NOT CLASSIFIED YET — PERFORMANCE IS TRACKED EITHER WAY. <span class="link" data-cmd="TRIAGE">[ TRIAGE IN ONE SCREEN ]</span></p>` : ''; })()}
 ${bar('POSITIONS', btn('TRIAGE', 'TRIAGE') + ' ' + btn('+ QUICK', 'QUICK') + ' ' + btn('+ FULL', 'NEW', 'grn'))}
-${ts.length ? `<div class="scrollx"><table><tr><th>TKR</th><th>NAME</th><th>STATUS</th><th>CONV</th><th class="n">TGT WT</th><th class="n">ACT WT</th><th class="n">CTR bps</th><th>COVERAGE</th><th>LAST REVIEW</th><th>NEXT EARN</th></tr>${rows}</table></div>`
+${ts.length ? `<div class="scrollx"><table><tr><th>TKR</th><th>NAME</th><th>STATUS</th><th>CONV</th><th class="n">TGT WT</th><th class="n">ACT WT</th><th class="n">CTR bps</th><th class="n">YIELD</th><th>COVERAGE</th><th>LAST REVIEW</th><th>NEXT EARN</th></tr>${rows}</table></div>`
       : `<p class="muted">NO POSITIONS YET. TYPE <span class="y">NEW TICKER</span> TO UNDERWRITE ONE, OR <span class="link" data-cmd="DEMO">DEMO</span> TO EXPLORE WITH SAMPLE DATA.</p>`}`;
 };
 
@@ -947,6 +999,26 @@ function chartHover(e) {
 ['pointermove', 'pointerdown'].forEach(ev => document.addEventListener(ev, chartHover, { passive: true }));
 document.addEventListener('scroll', () => { tipEl.hidden = true; }, { passive: true, capture: true });
 
+SCREENS.CASH = () => {
+  const F = cashFlows(), I = incomeModel();
+  if (!F.length) return `<div class="title"><h1>CASH FLOW & INCOME</h1></div><p class="muted">NO STATEMENTS YET. SEE <span class="link" data-cmd="DATA">DATA</span>.</p>`;
+  const P = F.filter(f => !f.baseline), T = k => P.reduce((a, f) => a + f[k], 0);
+  const inc = P.map(f => f.div + f.int);
+  return `<div class="title"><h1>CASH FLOW & INCOME</h1><span class="sub">FROM STATEMENT ACTIVITY · YIELD AS OF ${I.asOf}</span></div>
+  <div class="stats">${stat('DIVIDEND YIELD' + (I.est ? ' (EST)' : ''), pct(I.yld).replace('+', ''))}${stat('YIELD ON INVESTED', pct(I.yldInvested).replace('+', ''))}${stat('EST. ANNUAL INCOME', fmt$(I.income))}${stat('MONTHLY RUN-RATE', fmt$(I.income / 12))}${stat('PAYERS', I.payers + ' / ' + I.rows.length)}${stat('RECEIVED SINCE ' + (I.since || '—'), fmt$(I.received, 2), 'up')}</div>
+  ${P.length ? `${bar('INCOME RECEIVED BY STATEMENT PERIOD', 'DIVIDENDS + INTEREST')}
+  ${columnChart(P.map(f => f.end), [{ name: 'INCOME', color: CC.gain, values: inc }], { h: 160, fmt: v => '$' + Math.round(v), tip: v => fmt$(v, 2), cmd: d => 'PERF ' + d })}` : ''}
+  ${bar('CASH FLOW BY STATEMENT', 'OPENING CASH + FLOWS = CLOSING CASH')}
+  <div class="scrollx"><table><tr><th>PERIOD END</th><th class="n">OPENING</th><th class="n">ADDED</th><th class="n">WITHDRAWN</th><th class="n">DIVIDENDS</th><th class="n">INTEREST</th><th class="n">FEES</th><th class="n">BOUGHT</th><th class="n">SOLD</th><th class="n">OTHER</th><th class="n">CLOSING</th></tr>
+  ${F.slice().reverse().map(f => f.baseline ? `<tr><td>${f.end}</td><td colspan="9" class="muted">STARTING POINT</td><td class="n">${fmt$(f.close, 2)}</td></tr>` : `<tr data-cmd="PERF ${f.end}"><td>${f.end}</td><td class="n">${fmt$(f.open, 2)}</td><td class="n">${f.dep ? fmt$(f.dep, 2) : '—'}</td><td class="n">${f.wd ? fmt$(-f.wd, 2) : '—'}</td><td class="n up">${fmt$(f.div, 2)}</td><td class="n">${fmt$(f.int, 2)}</td><td class="n ${f.fee ? 'dn' : ''}">${f.fee ? fmt$(f.fee, 2) : '—'}</td><td class="n">${fmt$(f.buy, 2)}</td><td class="n">${fmt$(f.sell, 2)}</td><td class="n muted">${Math.abs(f.other) < 0.005 ? '—' : fmt$(f.other, 2)}</td><td class="n">${fmt$(f.close, 2)}</td></tr>`).join('')}
+  ${P.length ? `<tr><td class="y">TOTAL</td><td></td><td class="n">${fmt$(T('dep'), 2)}</td><td class="n">${fmt$(-T('wd'), 2)}</td><td class="n up">${fmt$(T('div'), 2)}</td><td class="n">${fmt$(T('int'), 2)}</td><td class="n">${fmt$(T('fee'), 2)}</td><td class="n">${fmt$(T('buy'), 2)}</td><td class="n">${fmt$(T('sell'), 2)}</td><td class="n muted">${fmt$(T('other'), 2)}</td><td></td></tr>` : ''}</table></div>
+  <p class="muted">ADDED/WITHDRAWN = MONEY MOVED IN OR OUT OF THE FUND (NOT TRADES). OTHER = ROUNDING, ACCRUALS AND ITEMS THE STATEMENT DOESN'T ITEMIZE.</p>
+  ${bar('DIVIDEND YIELD BY HOLDING', 'TTM = LAST 12 MONTHS PAID · EST = HELD < 1 YEAR, ANNUALIZED FROM PAYMENTS SEEN')}
+  <div class="scrollx"><table><tr><th>TKR</th><th class="n">SHARES</th><th class="n">PRICE</th><th class="n">DIV/SHARE (12M)</th><th class="n">YIELD</th><th class="n">EST. ANNUAL</th><th class="n">% OF INCOME</th><th>BASIS</th></tr>
+  ${I.rows.map(r => `<tr data-cmd="${r.ticker} POS"><td class="y">${r.ticker}</td><td class="n">${fmtN(r.qty, r.qty % 1 ? 3 : 0)}</td><td class="n">${fmt$(r.price, 2)}</td><td class="n">${r.dps != null ? fmt$(r.dps, 2) : '—'}</td><td class="n">${r.yld != null ? (r.yld * 100).toFixed(2) + '%' : '—'}</td><td class="n">${r.income != null ? fmt$(r.income, 2) : '—'}</td><td class="n">${r.income && I.income ? (r.income / I.income * 100).toFixed(1) + '%' : '—'}</td><td class="muted">${r.dps === 0 ? 'NONE' : r.basis || 'NO DATA'}</td></tr>`).join('')}
+  <tr><td class="y">FUND</td><td colspan="3"></td><td class="n">${pct(I.yld).replace('+', '')}</td><td class="n">${fmt$(I.income, 2)}</td><td></td><td class="muted">OF NAV ${fmt$(latestStatement().nav)}</td></tr></table></div>`;
+};
+
 function perfCharts(H, tot, all) {
   const B = primaryBench(), dates = [H[0].start, ...H.map(p => p.end)];
   let cf = 1, cb = 1;
@@ -959,7 +1031,8 @@ function perfCharts(H, tot, all) {
   const per = hasB ? [{ name: 'FUND', color: CC.fund, values: H.map(p => p.ret) }, { name: B.id, color: CC.bench, values: H.map(p => p.bench) }] : [{ name: 'FUND', color: CC.fund, values: H.map(p => p.ret) }];
   const ctr = all.map(t => ({ label: t, value: tot[t], cmd: t + ' POS', tip: [['TOTAL CONTRIBUTION', bps(tot[t]) + ' bps'], ['STATEMENTS HELD', String(H.filter(p => p.rows.some(r => r.ticker === t)).length)]] }))
     .concat([{ label: 'CASH/FEES', value: H.reduce((s, p) => s + p.otherContrib, 0) }]);
-  const proxyNote = hasB && usesProxy(B) ? `<p class="muted">BENCHMARK USES THE S&P 500 PRICE INDEX (DIVIDENDS EXCLUDED, ~0.1%/MONTH LOW) UNTIL ETF TOTAL-RETURN PRICES ARE AVAILABLE.</p>` : '';
+  const proxyNote = !hasB ? '' : benchIsTR(B) ? `<p class="muted">BENCHMARK = S&P 500 TOTAL RETURN INDEX (DIVIDENDS REINVESTED), MATCHING HOW YOUR FUND'S RETURN COUNTS DIVIDENDS.</p>`
+    : `<p class="muted">BENCHMARK USES PRICE-ONLY CLOSES (DIVIDENDS EXCLUDED — ROUGHLY 0.1%/MONTH LOW FOR STOCKS, MORE FOR BONDS).</p>`;
   return `${bar('CUMULATIVE RETURN — FUND VS ' + esc(B.id), 'GROWTH SINCE ' + H[0].start + ' · HOVER OR TAP FOR VALUES')}
   ${legend(lines.map(s => [s.name, s.color]))}${lineChart(dates, lines)}${note}${proxyNote}
   ${bar('RETURN BY STATEMENT PERIOD', 'TAP A PERIOD FOR DETAIL')}
@@ -1042,13 +1115,13 @@ SCREENS.WHY = ([id, ...rest]) => {
 SCREENS.BMK = () => `
 <div class="title"><h1>BENCHMARKS</h1><span class="sub">PRIMARY BENCHMARK DRIVES PERF AND DECISION SCORING</span></div>
 <table><tr><th>ID</th><th>NAME</th><th>MIX (REBALANCED EACH PERIOD)</th><th>DATA</th><th></th></tr>
-${S.benchmarks.map(b => `<tr><td class="y">${esc(b.id)}</td><td>${esc(b.name)}</td><td>${b.mix.map(c => `${esc(c.ticker)} ${(c.weight * 100).toFixed(0)}%`).join(' / ')}</td><td>${!b.mix.every(c => benchSeries(c.ticker)) ? '<span class="flag">NO PRICES</span>' : usesProxy(b) ? '<span class="c">OK · S&P INDEX, EX-DIVIDENDS</span>' : '<span class="up">OK</span>'}</td>
+${S.benchmarks.map(b => `<tr><td class="y">${esc(b.id)}</td><td>${esc(b.name)}</td><td>${b.mix.map(c => `${esc(c.ticker)} ${(c.weight * 100).toFixed(0)}%`).join(' / ')}</td><td>${!b.mix.every(c => benchSeries(c.ticker)) ? '<span class="flag">NO PRICES</span>' : benchIsTR(b) ? '<span class="up">OK · TOTAL RETURN</span>' : usesProxy(b) ? '<span class="c">OK · S&P INDEX, EX-DIVIDENDS</span>' : '<span class="up">OK · PRICE ONLY</span>'}</td>
 <td>${b.id === S.primaryBench ? '<span class="verdict STRENGTHENED">PRIMARY</span>' : btn('MAKE PRIMARY', 'BMK PRIMARY ' + b.id) + ' ' + btn('DEL', 'BMK DELETE ' + b.id, 'red')}</td></tr>`).join('')}</table>
 ${bar('NEW CUSTOM BENCHMARK')}
 <form class="f" data-form="bmk"><div class="row"><div><label>ID (SHORT)</label><input name="id" required placeholder="6040" autocapitalize="characters"></div><div><label>NAME</label><input name="name" required placeholder="60/40 SPY/AGG"></div></div>
 <label>COMPONENTS — TICKER WEIGHT, COMMA SEPARATED</label><input name="mix" required placeholder="SPY 60, AGG 40" autocapitalize="characters">
 <div class="btns"><button class="key grn">ADD BENCHMARK</button></div></form>
-<p class="muted">PRICES ARRIVE NIGHTLY (DIVIDEND-ADJUSTED, SO BENCHMARKS ARE TOTAL RETURN). THE FEED CARRIES A FIXED, WHOLE-MARKET LIST — NEVER YOUR HOLDINGS. ${Object.keys(S.benchPrices).length ? 'AVAILABLE NOW: ' + Object.keys(S.benchPrices).filter(k => !k.includes(':')).sort().join(' ') + (S.benchPrices['FRED:SP500'] ? ' · S&P 500 INDEX (FALLBACK FOR SPY/VOO/IVV)' : '') : 'NO PRICES LOADED YET.'}</p>`;
+<p class="muted">PRICES ARRIVE NIGHTLY (DIVIDEND-ADJUSTED, SO BENCHMARKS ARE TOTAL RETURN). THE FEED CARRIES A FIXED, WHOLE-MARKET LIST — NEVER YOUR HOLDINGS. ${Object.keys(S.benchPrices).length ? 'AVAILABLE NOW: ' + Object.keys(S.benchPrices).filter(k => !k.includes(':')).sort().join(' ') + (S.benchPrices['TR:SP500'] ? ' · S&P 500 TOTAL RETURN INDEX (USED FOR SPY/VOO/IVV)' : '') + '. OTHER ETFS ARE PRICE-ONLY (EXCLUDE DIVIDENDS).' : 'NO PRICES LOADED YET.'}</p>`;
 
 SCREENS.CNST = () => {
   const ts = tickers().filter(t => S.positions[t].status !== 'CLOSED');
@@ -1334,7 +1407,7 @@ function importStatement(j) {
   const list = Array.isArray(j) ? j : j.statements ? j.statements : [j];
   let n = 0;
   const pick = (o, keys) => Object.fromEntries(keys.filter(k => o && o[k] !== undefined).map(k => [k, o[k]]));
-  const H_KEYS = ['ticker', 'name', 'qty', 'price', 'type'], T_KEYS = ['id', 'date', 'type', 'ticker', 'qty', 'price', 'amount', 'note'];
+  const H_KEYS = ['ticker', 'name', 'qty', 'price', 'type', 'dps', 'dpsBasis'], T_KEYS = ['id', 'date', 'type', 'ticker', 'qty', 'price', 'amount', 'note'];
   for (const raw of list) {
     // Anything not on this list (names, addresses, account numbers…) is discarded, never stored.
     const s = pick(raw, ['source', 'periodStart', 'periodEnd', 'nav', 'cash', 'opening', 'holdings', 'transactions', 'benchPrices', 'prices']);
@@ -1498,7 +1571,7 @@ document.addEventListener('change', async e => {
   }
 });
 // ---------- slash commands ----------
-const CMDS = [['PORT', 'Portfolio overview'], ['PERF', 'Performance & contribution by statement'], ['DECS', 'Decision ledger'], ['CATS', 'Catalyst tracker'],
+const CMDS = [['PORT', 'Portfolio overview'], ['PERF', 'Performance & contribution by statement'], ['CASH', 'Cash flow, dividend yield & income'], ['DECS', 'Decision ledger'], ['CATS', 'Catalyst tracker'],
   ['EVTS', 'Calendar: earnings + catalysts'], ['JRNL', 'Strategy journal'], ['CNST', 'Consistency scorecard'], ['TRIAGE', 'Classify unclassified positions'],
   ['QUICK', 'Quick-add a position (one line)'], ['NEW', 'Full underwriting memo'], ['BMK', 'Benchmarks'], ['DATA', 'Import statements, backup, settings'],
   ['SYNC', 'Sync across devices'], ['LOCK', 'Passphrase & lock'], ['HELP', 'Every command']];

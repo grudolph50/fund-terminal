@@ -78,15 +78,32 @@ async function fred(id) {
   return Object.keys(out).length ? out : null;
 }
 
+// CNBC chart API: keyless, answers from GitHub Actions. Daily closes (price-only for ETFs).
+async function cnbc(sym) {
+  const r = await get(`https://ts-api.cnbc.com/harmony/app/charts/5Y.json?symbol=${encodeURIComponent(sym)}`, 'cnbc');
+  const j = r && r.ok ? await r.json().catch(() => null) : null;
+  const bars = j?.barData?.priceBars; if (!Array.isArray(bars) || !bars.length) return null;
+  const out = {};
+  for (const b of bars) { const d = String(b.tradeTime || ''); const day = d.slice(0, 4) + '-' + d.slice(4, 6) + '-' + d.slice(6, 8); if (day >= FROM && isFinite(+b.close)) out[day] = +(+b.close).toFixed(4); }
+  return Object.keys(out).length ? out : null;
+}
+// Total-return indexes (dividends reinvested) — preferred over price-only ETF closes for the S&P 500.
+const TR_INDEX = { 'TR:SP500': '.SPXTR' };
+
 async function prices() {
   const old = await readJson('data/prices.json', { prices: {} }), out = {}, src = {};
   for (const t of BENCH) {
     let s = await tiingo(t), from = 'tiingo';
+    if (!s) { s = await cnbc(t); from = 'cnbc'; }
     if (!s) { s = await yahoo(t); from = 'yahoo'; }
     if (!s) { s = await stooq(t); from = 'stooq'; }
     console.log(t, s ? from + ' ' + Object.keys(s).length : 'FAILED');
     if (s) { out[t] = s; src[t] = from; } else if (old.prices?.[t]) { out[t] = old.prices[t]; src[t] = 'stale'; }
     await sleep(250);
+  }
+  for (const [key, sym] of Object.entries(TR_INDEX)) {
+    const s = await cnbc(sym); console.log(key, s ? 'cnbc ' + Object.keys(s).length : 'FAILED');
+    if (s) { out[key] = s; src[key] = 'cnbc'; } else if (old.prices?.[key]) { out[key] = old.prices[key]; src[key] = 'stale'; }
   }
   for (const [k, id] of Object.entries(FRED)) {
     const s = await fred(id); const key = 'FRED:' + k;
@@ -96,7 +113,7 @@ async function prices() {
   const ok = Object.values(src).filter(x => x !== 'stale').length;
   console.log(`prices: ${ok}/${BENCH.length} refreshed`, JSON.stringify(src));
   if (!ok) { console.log('prices: no source reachable, keeping previous file'); return; }
-  await writeFile('data/prices.json', JSON.stringify({ updated: ymd(new Date()), adjusted: 'dividend-adjusted closes (total return) where the source provides them', tickers: BENCH, proxies: { SPY: 'FRED:SP500', VOO: 'FRED:SP500', IVV: 'FRED:SP500' }, prices: out }) + '\n');
+  await writeFile('data/prices.json', JSON.stringify({ updated: ymd(new Date()), sources: src, note: 'tiingo = dividend-adjusted; cnbc/stooq = price-only closes; TR:* = total-return index', tickers: BENCH, proxies: { SPY: 'TR:SP500', VOO: 'TR:SP500', IVV: 'TR:SP500' }, prices: out }) + '\n');
 }
 
 async function earnings() {
