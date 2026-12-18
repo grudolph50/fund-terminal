@@ -118,3 +118,14 @@ pre.help{color:var(--white);white-space:pre-wrap;line-height:1.45}
 .sg .d{color:var(--grey)}
 .sg.on,.sg:hover{background:var(--amber)} .sg.on .c1,.sg.on .d,.sg:hover .c1,.sg:hover .d{color:#000}
 .sg.hint{cursor:default;background:#050505!important;font-size:11px} .sg.hint .d{color:var(--amber-dim)!important}
+
+/* charts */
+.chart{display:block;width:100%;max-width:980px;height:auto;font-family:var(--font);font-size:11px;margin:2px 0 6px;touch-action:pan-y}
+.chart .hit{cursor:pointer}
+.lgd{display:flex;gap:18px;color:var(--white);font-size:12px;margin:4px 0 0 50px}
+.lgd i,#tip i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:6px;vertical-align:-1px}
+#tip{position:fixed;z-index:50;pointer-events:none;background:#0d0d0d;border:1px solid #3a3a3a;color:var(--white);padding:6px 8px;font-size:12px;min-width:150px;box-shadow:0 4px 14px rgba(0,0,0,.6)}
+#tip b{color:var(--amber);display:block;margin-bottom:3px}
+#tip .tr{display:flex;align-items:center;gap:2px;line-height:1.5}
+#tip .tr span:nth-child(2){flex:1;color:var(--grey);margin-right:12px}
+#tip .tv{font-variant-numeric:tabular-nums}

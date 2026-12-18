@@ -1,0 +1,95 @@
+// Nightly data feed for Fund Terminal. Runs in GitHub Actions (.github/workflows/data-feed.yml).
+// PRIVACY: both lists are whole-market and fixed. Nothing here is derived from anyone's holdings,
+// so the public data/ folder reveals nothing about the portfolio.
+//   data/prices.json   — daily total-return closes (dividend-adjusted) for a fixed benchmark universe
+//   data/earnings.json — the entire US earnings calendar for the next ~90 days
+import { readFile, writeFile } from 'node:fs/promises';
+
+const BENCH = [
+  // US broad / style / size
+  'SPY', 'VOO', 'IVV', 'VTI', 'QQQ', 'DIA', 'IWM', 'IWB', 'MDY', 'IJH', 'IJR', 'RSP', 'VUG', 'VTV', 'IWF', 'IWD', 'SCHG', 'SCHD', 'SCHB', 'MTUM', 'QUAL', 'USMV',
+  // global / international
+  'VT', 'ACWI', 'VXUS', 'VEA', 'EFA', 'IEFA', 'VWO', 'EEM', 'IEMG', 'EWJ', 'EWU', 'EWG', 'EWC', 'FXI', 'INDA',
+  // fixed income / cash / real assets
+  'AGG', 'BND', 'TLT', 'IEF', 'SHY', 'BIL', 'SGOV', 'LQD', 'HYG', 'TIP', 'MUB', 'GLD', 'IAU', 'SLV', 'DBC', 'VNQ',
+  // sectors
+  'XLK', 'XLF', 'XLV', 'XLE', 'XLI', 'XLY', 'XLP', 'XLU', 'XLB', 'XLRE', 'XLC', 'SMH', 'SOXX', 'IGV', 'KRE', 'XBI', 'ITA',
+];
+const FROM = '2025-01-01';
+const UA = { 'User-Agent': 'Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36', 'Accept': 'application/json, text/plain, */*' };
+const sleep = ms => new Promise(r => setTimeout(r, ms));
+const ymd = d => d.toISOString().slice(0, 10);
+
+async function readJson(path, fallback) { try { return JSON.parse(await readFile(path, 'utf8')); } catch { return fallback; } }
+async function get(url, tries = 3) {
+  for (let i = 0; i < tries; i++) {
+    try { const r = await fetch(url, { headers: UA }); if (r.ok) return r; if (r.status < 500 && r.status !== 429) return r; } catch { }
+    await sleep(1500 * (i + 1));
+  }
+  return null;
+}
+
+async function yahoo(t) {
+  const p1 = Math.floor(Date.parse(FROM) / 1000), p2 = Math.floor(Date.now() / 1000) + 86400;
+  for (const host of ['query1', 'query2']) {
+    const r = await get(`https://${host}.finance.yahoo.com/v8/finance/chart/${t}?period1=${p1}&period2=${p2}&interval=1d&events=div,split`);
+    if (!r || !r.ok) continue;
+    const j = await r.json().catch(() => null), res = j?.chart?.result?.[0];
+    const ts = res?.timestamp, adj = res?.indicators?.adjclose?.[0]?.adjclose || res?.indicators?.quote?.[0]?.close;
+    if (!ts || !adj) continue;
+    const off = res.meta?.gmtoffset || 0, out = {};
+    ts.forEach((s, i) => { if (adj[i] != null) out[ymd(new Date((s + off) * 1000))] = +adj[i].toFixed(4); });
+    if (Object.keys(out).length) return out;
+  }
+  return null;
+}
+async function stooq(t) {   // fallback: unadjusted closes
+  const r = await get(`https://stooq.com/q/d/l/?s=${t.toLowerCase()}.us&i=d&d1=${FROM.replace(/-/g, '')}`);
+  if (!r || !r.ok) return null;
+  const lines = (await r.text()).trim().split('\n'); if (!/^Date,/.test(lines[0] || '')) return null;
+  const out = {}; for (const l of lines.slice(1)) { const c = l.split(','); if (c[4] && isFinite(+c[4])) out[c[0]] = +c[4]; }
+  return Object.keys(out).length ? out : null;
+}
+
+async function prices() {
+  const old = await readJson('data/prices.json', { prices: {} }), out = {}, src = {};
+  for (const t of BENCH) {
+    let s = await yahoo(t), from = 'yahoo';
+    if (!s) { s = await stooq(t); from = 'stooq'; }
+    if (s) { out[t] = s; src[t] = from; } else if (old.prices?.[t]) { out[t] = old.prices[t]; src[t] = 'stale'; }
+    await sleep(250);
+  }
+  const ok = Object.values(src).filter(x => x !== 'stale').length;
+  console.log(`prices: ${ok}/${BENCH.length} refreshed`, JSON.stringify(src));
+  if (!ok) { console.log('prices: no source reachable, keeping previous file'); return; }
+  await writeFile('data/prices.json', JSON.stringify({ updated: ymd(new Date()), adjusted: 'dividend-adjusted closes (total return) where the source provides them', tickers: BENCH, prices: out }) + '\n');
+}
+
+async function earnings() {
+  const old = await readJson('data/earnings.json', { events: [] }), ev = new Map(), start = Date.now() - 7 * 864e5;
+  let okDays = 0;
+  for (let d = 0; d <= 97; d++) {
+    const day = new Date(start + d * 864e5), wd = day.getUTCDay(); if (wd === 0 || wd === 6) continue;
+    const r = await get(`https://api.nasdaq.com/api/calendar/earnings?date=${ymd(day)}`);
+    const j = r && r.ok ? await r.json().catch(() => null) : null;
+    if (j?.data !== undefined) okDays++;
+    for (const row of j?.data?.rows || []) {
+      const t = String(row.symbol || '').trim().toUpperCase(); if (!/^[A-Z][A-Z0-9.\-]{0,9}$/.test(t)) continue;
+      const time = /pre/i.test(row.time || '') ? 'BMO' : /after/i.test(row.time || '') ? 'AMC' : '';
+      ev.set(t + ymd(day), { ticker: t, date: ymd(day), time });
+    }
+    await sleep(300);
+  }
+  console.log(`earnings: ${ev.size} events from ${okDays} trading days`);
+  if (okDays < 20) {
+    // Source unavailable: keep what we had (still-future events only) rather than wiping the calendar.
+    const keep = (old.events || []).filter(e => e.date >= ymd(new Date(start)));
+    if (!keep.length) return;
+    await writeFile('data/earnings.json', JSON.stringify({ updated: old.updated, events: keep }) + '\n'); return;
+  }
+  const events = [...ev.values()].sort((a, b) => a.date.localeCompare(b.date) || a.ticker.localeCompare(b.ticker));
+  await writeFile('data/earnings.json', JSON.stringify({ updated: ymd(new Date()), source: 'whole-market calendar', events }) + '\n');
+}
+
+await prices();
+await earnings();

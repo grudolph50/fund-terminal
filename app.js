@@ -592,7 +592,8 @@ SCREENS.POS = ([t]) => {
   ${catsFor(t).length ? catTable(catsFor(t).slice(0, 8), false) : `<p class="muted">NO DATED CATALYSTS. <span class="link" data-cmd="${t} CAT">ADD ONE</span></p>`}
   ${bar('REVIEWS', btn('+', t + ' RVW', 'grn'))}
   ${rv.length ? rv.slice(0, 6).map(r => `<div class="field"><span class="verdict ${r.verdict}">${r.verdict}</span> <span class="muted">${r.date}</span><div class="v">${esc(r.note)}</div></div>`).join('') : '<p class="muted">NO REVIEWS YET.</p>'}
-  ${bar('CONTRIBUTION BY STATEMENT')}
+  ${bar('CONTRIBUTION BY STATEMENT', 'bps OF FUND')}
+  ${per.length > 1 ? columnChart(per.map(x => x.end), [{ name: t, values: per.map(x => x.r.contrib) }], { h: 160, w: 470, fmt: bpsTick, tip: v => bps(v) + ' bps', polar: true, cmd: d => 'PERF ' + d }) : ''}
   ${per.length ? `<table><tr><th>PERIOD</th><th class="n">P&L</th><th class="n">bps</th><th>ACTIONS</th></tr>${per.slice().reverse().map(x => `<tr data-cmd="PERF ${x.end}"><td>${x.end}</td><td class="n ${cls(x.r.pnl)}">${fmt$(x.r.pnl)}</td><td class="n ${cls(x.r.contrib)}">${bps(x.r.contrib)}</td><td>${x.r.actions.map(act).join('')}</td></tr>`).join('')}</table>` : '<p class="muted">NO STATEMENT DATA YET.</p>'}
   ${bar('DECISIONS')}
   ${decs.length ? decTable(decs, true) : '<p class="muted">NO TRADES RECORDED.</p>'}
@@ -809,6 +810,150 @@ SCREENS.EARN = ([t, id]) => {
   ${evs.length > 1 ? bar('ALL ' + t + ' EVENTS') + evs.slice().reverse().map(x => `<div class="link" data-cmd="${t} EARN ${x.id}">${x.date} ${x.time || ''} ${x.post?.impact ? `<span class="verdict ${x.post.impact}">${x.post.impact}</span>` : ''}</div>`).join('') : ''}`;
 };
 
+// ---------- CHARTS (inline SVG; the tables under each chart are the table view) ----------
+// Colors validated for the black surface (dark band, CVD, contrast): fund/bench and gain/loss pairs.
+const CC = { fund: '#e0801a', bench: '#2aa0d8', gain: '#10a37a', loss: '#f04a3a', grid: '#1e1e1e', zero: '#555', ink: '#e8e8e8', ink2: '#8a8a8a' };
+const CHARTS = {};
+let chartSeq = 0;
+function niceTicks(lo, hi, n = 4) {
+  if (hi - lo < 1e-9) { lo -= 0.005; hi += 0.005; }
+  const raw = (hi - lo) / n, mag = Math.pow(10, Math.floor(Math.log10(raw)));
+  const step = [1, 2, 2.5, 5, 10].map(m => m * mag).find(s => s >= raw * 0.999);
+  const out = [];
+  for (let v = Math.floor(lo / step + 1e-9) * step; v <= Math.ceil(hi / step - 1e-9) * step + step / 2; v += step) out.push(Math.abs(v) < step / 1e6 ? 0 : +v.toPrecision(10));
+  return out;
+}
+const pctTick = v => (v > 0 ? '+' : '') + (+(v * 100).toFixed(1)) + '%';
+const bpsTick = v => (v > 0 ? '+' : '') + Math.round(v * 1e4);
+const r1 = v => +v.toFixed(1);
+// Column / bar rounded on the data end only, square at the baseline.
+function colPath(x, w, y0, y1) {
+  const h = Math.abs(y1 - y0); if (h < 0.5) return `M${r1(x)},${r1(y0)}h${r1(w)}`;
+  const r = Math.min(4, w / 2, h), s = y1 < y0 ? 1 : -1;
+  return `M${r1(x)},${r1(y0)}V${r1(y1 + s * r)}Q${r1(x)},${r1(y1)} ${r1(x + r)},${r1(y1)}H${r1(x + w - r)}Q${r1(x + w)},${r1(y1)} ${r1(x + w)},${r1(y1 + s * r)}V${r1(y0)}Z`;
+}
+function rowPath(y, h, x0, x1) {
+  const w = Math.abs(x1 - x0); if (w < 0.5) return `M${r1(x0)},${r1(y)}v${r1(h)}`;
+  const r = Math.min(4, h / 2, w), s = x1 > x0 ? 1 : -1;
+  return `M${r1(x0)},${r1(y)}H${r1(x1 - s * r)}Q${r1(x1)},${r1(y)} ${r1(x1)},${r1(y + r)}V${r1(y + h - r)}Q${r1(x1)},${r1(y + h)} ${r1(x1 - s * r)},${r1(y + h)}H${r1(x0)}Z`;
+}
+const legend = items => `<div class="lgd">${items.map(([n, c]) => `<span><i style="background:${c}"></i>${esc(n)}</span>`).join('')}</div>`;
+const tipRows = (head, rows) => `<b>${esc(head)}</b>` + rows.map(([k, v, c]) => `<div class="tr">${c ? `<i style="background:${c}"></i>` : '<i></i>'}<span>${esc(k)}</span><span class="tv">${esc(v)}</span></div>`).join('');
+const dateTick = (d, span) => span > 400 ? d.slice(0, 7) : d.slice(5).replace('-', '/');
+function pickTicks(n, max) { if (n <= max) return [...Array(n).keys()]; const k = Math.ceil((n - 1) / (max - 1)), out = []; for (let i = 0; i < n; i += k) out.push(i); if (out[out.length - 1] !== n - 1) { if (n - 1 - out[out.length - 1] < k / 2) out.pop(); out.push(n - 1); } return out; }
+
+// Cumulative-return line chart, x = calendar time. series: [{name,color,values:[v|null]}]
+function lineChart(dates, series, { h = 250, fmt = pctTick, tip = pct } = {}) {
+  const id = 'c' + (++chartSeq), W = 720, L = 50, R = 118, T = 12, B = 24, H = h;
+  const t0 = Date.parse(dates[0]), t1 = Date.parse(dates[dates.length - 1]), span = (t1 - t0) / 864e5;
+  const X = d => L + (t1 > t0 ? (Date.parse(d) - t0) / (t1 - t0) : 0.5) * (W - L - R);
+  const vals = series.flatMap(s => s.values).filter(v => v != null).concat(0);
+  const ticks = niceTicks(Math.min(...vals), Math.max(...vals)), lo = ticks[0], hi = ticks[ticks.length - 1];
+  const Y = v => T + (hi - v) / (hi - lo) * (H - T - B);
+  let g = ticks.map(v => `<line x1="${L}" x2="${W - R}" y1="${r1(Y(v))}" y2="${r1(Y(v))}" stroke="${v === 0 ? CC.zero : CC.grid}" stroke-width="1"/><text x="${L - 6}" y="${r1(Y(v) + 4)}" text-anchor="end" fill="${CC.ink2}">${fmt(v)}</text>`).join('');
+  g += pickTicks(dates.length, 6).map(i => `<text x="${r1(X(dates[i]))}" y="${H - 6}" text-anchor="${i === 0 ? 'start' : i === dates.length - 1 ? 'end' : 'middle'}" fill="${CC.ink2}">${dateTick(dates[i], span)}</text>`).join('');
+  const ends = [];
+  for (const s of series) {
+    let d = '', pen = false;
+    s.values.forEach((v, i) => { if (v == null) { pen = false; return; } d += (pen ? 'L' : 'M') + r1(X(dates[i])) + ',' + r1(Y(v)); pen = true; });
+    if (d) g += `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>`;
+    const li = s.values.map((v, i) => v == null ? -1 : i).filter(i => i >= 0).pop();
+    if (li != null) ends.push({ s, x: X(dates[li]), y: Y(s.values[li]), v: s.values[li] });
+  }
+  ends.forEach(e => g += `<circle cx="${r1(e.x)}" cy="${r1(e.y)}" r="4" fill="${e.s.color}" stroke="#000" stroke-width="2"/>`);
+  ends.sort((a, b) => a.y - b.y).forEach((e, i, a) => { e.ly = i ? Math.max(e.y, a[i - 1].ly + 15) : e.y; });
+  ends.forEach(e => g += `<text x="${r1(e.x + 9)}" y="${r1(e.ly + 4)}" fill="${CC.ink}">${esc(e.s.short || e.s.name)} ${tip(e.v)}</text>`);
+  g += `<g class="xh" display="none"><line y1="${T}" y2="${H - B}" stroke="${CC.ink2}" stroke-width="1"/>${series.map(s => `<circle r="4" fill="${s.color}" stroke="#000" stroke-width="2"/>`).join('')}</g>`;
+  g += `<rect class="hit" x="${L}" y="0" width="${W - L - R + 8}" height="${H}" fill="transparent"/>`;
+  CHARTS[id] = { type: 'x', W, xs: dates.map(X), ys: series.map(s => s.values.map(v => v == null ? null : Y(v))),
+    tips: dates.map((d, i) => tipRows(d, series.map(s => [s.name, tip(s.values[i]), s.color]).concat(series.length === 2 && series[0].values[i] != null && series[1].values[i] != null ? [['EXCESS', tip(series[0].values[i] - series[1].values[i])]] : []))) };
+  return `<svg class="chart" data-chart="${id}" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(series.map(s => s.name).join(' vs '))} cumulative return">${g}</svg>`;
+}
+
+// Grouped columns per period. series: [{name,color,values}]; polar=true colors by sign instead.
+function columnChart(labels, series, { h = 190, w = 720, fmt = pctTick, tip = pct, cmd = null, polar = false } = {}) {
+  const id = 'c' + (++chartSeq), W = w, L = 50, R = 12, T = 12, B = 24, H = h, n = labels.length;
+  const vals = series.flatMap(s => s.values).filter(v => v != null).concat(0);
+  const ticks = niceTicks(Math.min(...vals), Math.max(...vals)), lo = ticks[0], hi = ticks[ticks.length - 1];
+  const Y = v => T + (hi - v) / (hi - lo) * (H - T - B);
+  const band = (W - L - R) / n, k = series.length, bw = Math.max(2, Math.min(24, (band * 0.72 - 2 * (k - 1)) / k)), gw = k * bw + 2 * (k - 1);
+  let g = ticks.map(v => `<line x1="${L}" x2="${W - R}" y1="${r1(Y(v))}" y2="${r1(Y(v))}" stroke="${v === 0 ? CC.zero : CC.grid}" stroke-width="1"/><text x="${L - 6}" y="${r1(Y(v) + 4)}" text-anchor="end" fill="${CC.ink2}">${fmt(v)}</text>`).join('');
+  const span = n > 1 ? days(labels[0], labels[n - 1]) : 0;
+  g += pickTicks(n, 8).map(i => `<text x="${r1(L + band * (i + 0.5))}" y="${H - 6}" text-anchor="middle" fill="${CC.ink2}">${dateTick(labels[i], span)}</text>`).join('');
+  labels.forEach((lab, i) => {
+    const x0 = L + band * (i + 0.5) - gw / 2;
+    series.forEach((s, j) => { const v = s.values[i]; if (v == null) return; g += `<path d="${colPath(x0 + j * (bw + 2), bw, Y(0), Y(v))}" fill="${polar ? (v >= 0 ? CC.gain : CC.loss) : s.color}"/>`; });
+    const t = tipRows(lab, series.map(s => [s.name, tip(s.values[i]), polar ? null : s.color]).concat(k === 2 && series[0].values[i] != null && series[1].values[i] != null ? [['EXCESS', tip(series[0].values[i] - series[1].values[i])]] : []));
+    g += `<rect class="hit" x="${r1(L + band * i)}" y="0" width="${r1(band)}" height="${H}" fill="transparent" data-tip="${esc(t)}"${cmd ? ` data-cmd="${esc(cmd(lab))}"` : ''}/>`;
+  });
+  return `<svg class="chart" data-chart="${id}" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(series.map(s => s.name).join(' vs '))} by period">${g}</svg>`;
+}
+
+// Horizontal diverging bars (contribution). rows: [{label, value, cmd, tip:[[k,v]]}]
+function divergeBars(rows, { fmt = v => bps(v) + ' bps', head = '' } = {}) {
+  const id = 'c' + (++chartSeq), W = 720, LBL = 70, VAL = 84, RH = 22, BH = 14, H = rows.length * RH + 6;
+  const vs = rows.map(r => r.value).concat(0), lo = Math.min(...vs), hi = Math.max(...vs);
+  const X = v => LBL + VAL + (hi > lo ? (v - lo) / (hi - lo) : 0.5) * (W - LBL - 2 * VAL);
+  let g = `<line x1="${r1(X(0))}" x2="${r1(X(0))}" y1="0" y2="${H}" stroke="${CC.zero}" stroke-width="1"/>`;
+  rows.forEach((r, i) => {
+    const y = 3 + i * RH, x1 = X(r.value), pos = r.value >= 0;
+    g += `<text x="4" y="${y + 15}" fill="${CC.ink}">${esc(r.label)}</text>`;
+    g += `<path d="${rowPath(y + (RH - BH) / 2, BH, X(0), x1)}" fill="${pos ? CC.gain : CC.loss}"/>`;
+    g += `<text x="${r1(pos ? x1 + 6 : x1 - 6)}" y="${y + 15}" text-anchor="${pos ? 'start' : 'end'}" fill="${CC.ink}">${esc(fmt(r.value))}</text>`;
+    g += `<rect class="hit" x="0" y="${y}" width="${W}" height="${RH}" fill="transparent" data-tip="${esc(tipRows(r.label + (head ? ' · ' + head : ''), r.tip || [['CONTRIBUTION', fmt(r.value)]]))}"${r.cmd ? ` data-cmd="${esc(r.cmd)}"` : ''}/>`;
+  });
+  return `<svg class="chart" data-chart="${id}" viewBox="0 0 ${W} ${H}" role="img" aria-label="contribution by position">${g}</svg>`;
+}
+
+// hover / touch layer (one tooltip, crosshair for line charts)
+const tipEl = Object.assign(document.createElement('div'), { id: 'tip', hidden: true });
+document.body.appendChild(tipEl);
+let xhOn = null;
+function placeTip(html, x, y) {
+  tipEl.innerHTML = html; tipEl.hidden = false;
+  const w = tipEl.offsetWidth, h = tipEl.offsetHeight;
+  tipEl.style.left = Math.max(4, Math.min(innerWidth - w - 4, x + 14)) + 'px';
+  tipEl.style.top = (y - h - 12 < 4 ? y + 18 : y - h - 12) + 'px';
+}
+function chartHover(e) {
+  const t = e.target instanceof Element ? e.target : null;
+  const svg = t && t.closest('svg[data-chart]'), c = svg && CHARTS[svg.dataset.chart];
+  if (xhOn && xhOn !== svg) { xhOn.querySelector('.xh')?.setAttribute('display', 'none'); xhOn = null; }
+  if (c && c.type === 'x') {
+    const b = svg.getBoundingClientRect(), vx = (e.clientX - b.left) / b.width * c.W;
+    let i = 0; c.xs.forEach((x, j) => { if (Math.abs(x - vx) < Math.abs(c.xs[i] - vx)) i = j; });
+    const xh = svg.querySelector('.xh'), [ln, ...dots] = xh.children;
+    ln.setAttribute('x1', c.xs[i]); ln.setAttribute('x2', c.xs[i]);
+    dots.forEach((d, s) => { const y = c.ys[s][i]; d.setAttribute('visibility', y == null ? 'hidden' : 'visible'); if (y != null) { d.setAttribute('cx', c.xs[i]); d.setAttribute('cy', y); } });
+    xh.removeAttribute('display'); xhOn = svg;
+    return placeTip(c.tips[i], b.left + c.xs[i] / c.W * b.width, e.clientY);
+  }
+  const tt = t && t.closest('[data-tip]');
+  if (tt) return placeTip(tt.dataset.tip, e.clientX, e.clientY);
+  tipEl.hidden = true;
+}
+['pointermove', 'pointerdown'].forEach(ev => document.addEventListener(ev, chartHover, { passive: true }));
+document.addEventListener('scroll', () => { tipEl.hidden = true; }, { passive: true, capture: true });
+
+function perfCharts(H, tot, all) {
+  const B = primaryBench(), dates = [H[0].start, ...H.map(p => p.end)];
+  let cf = 1, cb = 1;
+  const fund = [0, ...H.map(p => (cf *= 1 + p.ret) - 1)];
+  const bench = [0, ...H.map(p => cb == null || p.bench == null ? (cb = null) : (cb *= 1 + p.bench) - 1)];
+  const hasB = bench.slice(1).some(v => v != null);
+  const F = { name: 'FUND', color: CC.fund, values: fund }, Bs = { name: B.name.toUpperCase(), short: B.id, color: CC.bench, values: bench };
+  const lines = hasB ? [F, Bs] : [F];
+  const note = hasB ? '' : `<p class="muted">BENCHMARK LINE APPEARS ONCE PRICES FOR ${esc(B.mix.map(c => c.ticker).join(', '))} ARE IN THE NIGHTLY FEED (OR THE BENCHMARK USES TICKERS THE FEED DOESN'T CARRY — SEE <span class="link" data-cmd="BMK">BMK</span>).</p>`;
+  const per = hasB ? [{ name: 'FUND', color: CC.fund, values: H.map(p => p.ret) }, { name: B.id, color: CC.bench, values: H.map(p => p.bench) }] : [{ name: 'FUND', color: CC.fund, values: H.map(p => p.ret) }];
+  const ctr = all.map(t => ({ label: t, value: tot[t], cmd: t + ' POS', tip: [['TOTAL CONTRIBUTION', bps(tot[t]) + ' bps'], ['STATEMENTS HELD', String(H.filter(p => p.rows.some(r => r.ticker === t)).length)]] }))
+    .concat([{ label: 'CASH/FEES', value: H.reduce((s, p) => s + p.otherContrib, 0) }]);
+  return `${bar('CUMULATIVE RETURN — FUND VS ' + esc(B.id), 'GROWTH SINCE ' + H[0].start + ' · HOVER OR TAP FOR VALUES')}
+  ${legend(lines.map(s => [s.name, s.color]))}${lineChart(dates, lines)}${note}
+  ${bar('RETURN BY STATEMENT PERIOD', 'TAP A PERIOD FOR DETAIL')}
+  ${per.length > 1 ? legend(per.map(s => [s.name, s.color])) : ''}${columnChart(H.map(p => p.end), per, { cmd: d => 'PERF ' + d })}
+  ${bar('CUMULATIVE CONTRIBUTION BY POSITION', 'bps OF FUND · SUM OF EVERY STATEMENT · TAP TO OPEN')}
+  ${divergeBars(ctr, { head: 'SINCE ' + H[0].start })}`;
+}
 SCREENS.PERF = ([d]) => {
   const H = history();
   if (!H.length) return `<div class="title"><h1>PERFORMANCE</h1></div><p class="muted">NEEDS AT LEAST ONE STATEMENT WITH OPENING BALANCES, OR TWO STATEMENTS. SEE <span class="link" data-cmd="DATA">DATA</span>.</p>`;
@@ -816,7 +961,8 @@ SCREENS.PERF = ([d]) => {
     const P = H.find(p => p.end === d); if (!P) throw new Error('NO PERIOD ENDING ' + d);
     return `<div class="title"><h1>PERIOD ${P.start} → ${P.end}</h1></div>
     <div class="stats">${stat('START NAV', fmt$(P.nav0))}${stat('END NAV', fmt$(P.nav1))}${stat('NET FLOWS', fmt$(P.flows))}${stat('RETURN', pct(P.ret), cls(P.ret))}${stat(esc(primaryBench().id), pct(P.bench), cls(P.bench))}${stat('EXCESS', P.bench == null ? '—' : pct(P.ret - P.bench), cls(P.ret - P.bench))}</div>
-    ${bar('CONTRIBUTION BY POSITION')}
+    ${bar('CONTRIBUTION BY POSITION', 'bps OF FUND · TAP A BAR TO OPEN THE POSITION')}
+    ${divergeBars(P.rows.filter(r => Math.abs(r.contrib) >= 5e-6 || r.actions.length).map(r => ({ label: r.ticker, value: r.contrib, cmd: r.ticker + ' POS', tip: [['P&L', fmt$(r.pnl)], ['CONTRIBUTION', bps(r.contrib) + ' bps'], ['WEIGHT', pct(r.w0, 1) + ' → ' + pct(r.w1, 1)]].concat(r.actions.length ? [['ACTIONS', r.actions.join(', ')]] : []) })).concat([{ label: 'CASH/FEES', value: P.otherContrib }]), { head: P.end })}
     <div class="scrollx"><table><tr><th>TKR</th><th class="n">WT START</th><th class="n">WT END</th><th class="n">MV START</th><th class="n">BUYS</th><th class="n">SELLS</th><th class="n">INCOME</th><th class="n">MV END</th><th class="n">P&L</th><th class="n">CTR bps</th><th>ACTIONS</th></tr>
     ${P.rows.map(r => `<tr data-cmd="${r.ticker} POS"><td class="y">${r.ticker}</td><td class="n">${pct(r.w0, 1)}</td><td class="n">${pct(r.w1, 1)}</td><td class="n">${fmt$(r.mv0)}</td><td class="n">${fmt$(r.buys)}</td><td class="n">${fmt$(r.sells)}</td><td class="n">${fmt$(r.income)}</td><td class="n">${fmt$(r.mv1)}</td><td class="n ${cls(r.pnl)}">${fmt$(r.pnl)}</td><td class="n ${cls(r.contrib)}">${bps(r.contrib)}</td><td>${r.actions.map(act).join('')}</td></tr>`).join('')}
     <tr><td class="muted">CASH/FEES</td><td colspan="7"></td><td class="n ${cls(P.other)}">${fmt$(P.other)}</td><td class="n ${cls(P.otherContrib)}">${bps(P.otherContrib)}</td><td></td></tr>
@@ -831,6 +977,7 @@ SCREENS.PERF = ([d]) => {
   const cols = H.slice().reverse();
   return `<div class="title"><h1>PERFORMANCE</h1><span class="sub">TIME-WEIGHTED · MODIFIED DIETZ PER STATEMENT · BENCHMARK: ${esc(primaryBench().name)}</span></div>
   <div class="stats">${stat('SINCE ' + H[0].start, pct(twr), cls(twr))}${stat(esc(primaryBench().id), pct(bt), cls(bt))}${stat('EXCESS', bt == null ? '—' : pct(twr - bt), cls(twr - bt))}${stat('ANNUALIZED', ann == null ? '<1Y' : pct(ann), cls(ann))}${stat('PERIODS', H.length)}${stat('HIT RATE VS BMK', H.filter(p => p.bench != null).length ? Math.round(H.filter(p => p.bench != null && p.ret > p.bench).length / H.filter(p => p.bench != null).length * 100) + '%' : '—')}</div>
+  ${perfCharts(H, tot, all)}
   ${bar('CONTRIBUTION MATRIX (bps) — EVERY STATEMENT', 'I=INITIATE A=ADD T=TRIM X=EXIT')}
   <div class="scrollx"><table><tr><th>TKR</th><th class="n">TOTAL</th>${cols.map(p => `<th class="n link" data-cmd="PERF ${p.end}">${p.end.slice(2, 7)}</th>`).join('')}</tr>
   ${all.map(t => `<tr><td class="y link" data-cmd="${t} POS">${t}</td><td class="n ${cls(tot[t])}"><b>${bps(tot[t])}</b></td>${cols.map(p => { const r = p.rows.find(x => x.ticker === t); return `<td class="cell-c ${r ? cls(r.contrib) : 'muted'}">${r ? bps(r.contrib) + r.actions.map(act).join('') : '·'}</td>`; }).join('')}</tr>`).join('')}
@@ -888,7 +1035,7 @@ ${bar('NEW CUSTOM BENCHMARK')}
 <form class="f" data-form="bmk"><div class="row"><div><label>ID (SHORT)</label><input name="id" required placeholder="6040" autocapitalize="characters"></div><div><label>NAME</label><input name="name" required placeholder="60/40 SPY/AGG"></div></div>
 <label>COMPONENTS — TICKER WEIGHT, COMMA SEPARATED</label><input name="mix" required placeholder="SPY 60, AGG 40" autocapitalize="characters">
 <div class="btns"><button class="key grn">ADD BENCHMARK</button></div></form>
-<p class="muted">PRICES FOR BENCHMARK TICKERS ARRIVE VIA THE NIGHTLY DATA FEED (data/prices.json). UNTIL THEN THEY CAN RIDE ALONG IN STATEMENT IMPORTS ("benchPrices").</p>`;
+<p class="muted">PRICES ARRIVE NIGHTLY (DIVIDEND-ADJUSTED, SO BENCHMARKS ARE TOTAL RETURN). THE FEED CARRIES A FIXED, WHOLE-MARKET LIST — NEVER YOUR HOLDINGS. ${Object.keys(S.benchPrices).length ? 'AVAILABLE NOW: ' + Object.keys(S.benchPrices).sort().join(' ') : 'NO PRICES LOADED YET.'}</p>`;
 
 SCREENS.CNST = () => {
   const ts = tickers().filter(t => S.positions[t].status !== 'CLOSED');
