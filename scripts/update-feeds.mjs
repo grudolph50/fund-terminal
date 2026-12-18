@@ -163,6 +163,50 @@ async function earnings() {
   await writeFile('data/earnings.json', JSON.stringify({ updated: ymd(new Date()), source: 'whole-market calendar', events }) + '\n');
 }
 
+// ---- whole-market latest closes (every US-listed stock/ETF) -> data/quotes.json ----
+// The universe is the exchanges' full symbol directory, never anyone's holdings.
+async function universe() {
+  const syms = new Set(), ok = /^[A-Z]{1,5}(\.[A-Z])?$/;
+  for (const [u, col, testCol] of [['https://www.nasdaqtrader.com/dynamic/SymDir/nasdaqlisted.txt', 0, 3], ['https://www.nasdaqtrader.com/dynamic/SymDir/otherlisted.txt', 0, 6]]) {
+    const r = await get(u, 'nasdaqtrader'); if (!r || !r.ok) continue;
+    for (const line of (await r.text()).split('\n').slice(1)) { const c = line.split('|'); if (c.length < 7 || c[testCol] === 'Y') continue; const t = c[col].trim(); if (ok.test(t)) syms.add(t); }
+  }
+  console.log('universe: exchange directories', syms.size);
+  if (syms.size < 1000) {   // fallback: index constituent lists published on GitHub
+    for (const u of ['https://raw.githubusercontent.com/datasets/s-and-p-500-companies/main/data/constituents.csv']) {
+      const r = await get(u, 'github'); if (!r || !r.ok) continue;
+      for (const line of (await r.text()).split('\n').slice(1)) { const t = line.split(',')[0].trim().replace('-', '.'); if (ok.test(t)) syms.add(t); }
+    }
+    BENCH.forEach(t => syms.add(t));
+    console.log('universe: with fallback lists', syms.size);
+  }
+  return [...syms].sort();
+}
+async function quotes() {
+  const list = await universe(); if (!list.length) { console.log('quotes: no universe, keeping previous file'); return; }
+  const out = {}; let asOf = '', okReq = 0, badReq = 0;
+  for (let i = 0; i < list.length; i += 40) {
+    const batch = list.slice(i, i + 40);
+    const r = await get(`https://quote.cnbc.com/quote-html-webservice/restQuote/symbolType/symbol?symbols=${encodeURIComponent(batch.join('|'))}&requestMethod=itv&noform=1&partnerId=2&fund=1&exthrs=0&output=json`, 'cnbcq');
+    const j = r && r.ok ? await r.json().catch(() => null) : null;
+    let qs = j?.FormattedQuoteResult?.FormattedQuote; if (qs && !Array.isArray(qs)) qs = [qs];
+    if (!qs) { badReq++; if (badReq > 20 && !okReq) break; continue; }
+    okReq++;
+    for (const q of qs) {
+      const t = String(q.symbol || '').toUpperCase(), px = parseFloat(String(q.last || '').replace(/,/g, ''));
+      if (!t || !isFinite(px) || px <= 0) continue;
+      out[t] = +px.toFixed(4);
+      const d = String(q.last_time || '').slice(0, 10); if (/^\d{4}-\d{2}-\d{2}$/.test(d) && d > asOf) asOf = d;
+    }
+    if (i % 2000 === 0) console.log('quotes', i, '/', list.length, Object.keys(out).length);
+    await sleep(150);
+  }
+  console.log(`quotes: ${Object.keys(out).length} prices from ${okReq} requests (${badReq} failed), as of ${asOf}`);
+  if (Object.keys(out).length < 400) { console.log('quotes: too few, keeping previous file'); return; }
+  await writeFile('data/quotes.json', JSON.stringify({ updated: ymd(new Date()), asOf: asOf || ymd(new Date()), source: 'whole US market (exchange symbol directories)', closes: out }) + '\n');
+}
+
 const which = process.argv[2] || 'all';
+if (which === 'quotes') { await quotes(); process.exit(0); }
 if (which !== 'earnings') await prices();
 if (which !== 'prices') await earnings();
