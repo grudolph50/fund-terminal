@@ -56,6 +56,7 @@ const emptyState = () => ({
   benchPrices: {},        // TICKER -> {date: close}
   prices: {},             // TICKER -> {date: close}  (any ticker; feeds decision scoring after exits)
   lastBackup: null,
+  deleted: { statements: {} },   // tombstones so a deleted statement isn't merged back in by sync
   meta: {},               // {updated, device} — last local change, used when resolving sync conflicts
 });
 let S = emptyState();
@@ -114,7 +115,13 @@ function mergeStates(L, R) {
   const M = JSON.parse(JSON.stringify(L));
   const union = (a = [], b = [], key = 'id') => { const m = new Map(a.map(x => [x[key], x])); for (const x of b) if (!m.has(x[key])) m.set(x[key], x); return [...m.values()]; };
   for (const k of ['theses', 'reviews', 'journal', 'events', 'benchmarks', 'catalysts']) M[k] = union(L[k], R[k]);
-  M.statements = union(L.statements, R.statements, 'periodEnd');
+  const tomb = { ...((R.deleted || {}).statements || {}) };
+  for (const [k, v] of Object.entries((L.deleted || {}).statements || {})) if (!tomb[k] || v > tomb[k]) tomb[k] = v;
+  M.deleted = { ...(M.deleted || {}), statements: tomb };
+  // per period, the most recently imported copy wins; a deletion newer than the import removes it
+  const st = new Map();
+  for (const x of [...(R.statements || []), ...(L.statements || [])]) { const o = st.get(x.periodEnd); if (!o || (x.importedAt || '') >= (o.importedAt || '')) st.set(x.periodEnd, x); }
+  M.statements = [...st.values()].filter(x => !tomb[x.periodEnd] || (x.importedAt || '') > tomb[x.periodEnd]);
   M.positions = { ...(R.positions || {}), ...(L.positions || {}) };
   M.rationales = { ...(R.rationales || {}), ...(L.rationales || {}) };
   for (const k of ['benchPrices', 'prices']) { M[k] = {}; for (const src of [R[k] || {}, L[k] || {}]) for (const [t, ser] of Object.entries(src)) M[k][t] = { ...(M[k][t] || {}), ...ser }; }
@@ -265,6 +272,7 @@ const strict = t => TIERS[tierOf(t)].strict;
 const reviewDue = t => { const d = TIERS[tierOf(t)].review; if (!d || S.positions[t]?.status === 'CLOSED') return false; const r = lastReview(t), since = r ? r.date : (currentThesis(t)?.date || S.positions[t].created); return days(since, today()) > d; };
 const tierBadge = t => { const x = tierOf(t), th = currentThesis(t); return x === 'FULL' ? `<span class="tag">FULL</span>v${th?.version || 0}` : x === 'QUICK' ? '<span class="tag">QUICK</span>' : x === 'PASSIVE' ? '<span class="muted">PASSIVE</span>' : '<span class="muted">—</span>'; };
 function migrate() {
+  S.deleted ||= {}; S.deleted.statements ||= {};
   for (const t of Object.keys(S.positions)) {
     const p = S.positions[t]; if (p.tier) continue;
     const th = S.theses.filter(x => x.ticker === t).pop();
@@ -368,7 +376,7 @@ function history() {
   }
   return out;
 }
-const chain = rs => rs.reduce((a, r) => r == null || a == null ? null : a * (1 + r), 1) - 1;
+const chain = rs => { const g = rs.reduce((a, r) => r == null || a == null ? null : a * (1 + r), 1); return g == null ? null : g - 1; };
 function scoreDecision(d, asOf) {
   const series = markSeries(d.ticker);
   const at = asOf || latestMark(d.ticker)?.date;
@@ -1075,11 +1083,13 @@ SCREENS.CNST = () => {
 };
 
 SCREENS.DATA = () => `
-<div class="title"><h1>DATA</h1><span class="sub">EVERYTHING IS STORED ON THIS iPAD ONLY</span></div>
+<div class="title"><h1>DATA</h1><span class="sub">STORED ON THIS DEVICE${Sync.conf ? ' · SYNCED (ENCRYPTED)' : ' ONLY'}</span></div>
 ${bar('IMPORT STATEMENT', 'JSON PREPARED BY CLAUDE FROM YOUR BAIRD STATEMENTS')}
 <p>UPLOAD BAIRD STATEMENTS TO CLAUDE → RECEIVE A <span class="y">statement-YYYY-MM.json</span> → IMPORT IT HERE. RE-IMPORTING THE SAME PERIOD REPLACES IT.</p>
 <input type="file" id="f-import" accept=".json,application/json" multiple>
-<p class="muted">${S.statements.length} STATEMENTS LOADED${S.statements.length ? ': ' + statementsSorted().map(s => s.periodEnd).join(', ') : ''}</p>
+${S.statements.length ? `<table><tr><th>PERIOD END</th><th>SOURCE</th><th class="n">NAV</th><th class="n">HOLDINGS</th><th class="n">TRADES</th><th>IMPORTED</th><th></th></tr>
+${statementsSorted().map(s => `<tr><td class="y">${s.periodEnd}</td><td>${esc(s.source || '—')}</td><td class="n">${fmt$(s.nav)}</td><td class="n">${s.holdings.length}</td><td class="n">${(s.transactions || []).length}</td><td class="muted">${(s.importedAt || '').slice(0, 10) || '—'}</td><td>${btn('DELETE', 'DATA DELSTMT ' + s.periodEnd, 'red')}</td></tr>`).join('')}</table>
+<div class="btns">${btn('DELETE ALL STATEMENTS (KEEP MY NOTES)', 'DATA DELSTMT ALL', 'red')}</div>` : '<p class="muted">NO STATEMENTS LOADED.</p>'}
 ${bar('BACKUP & RESTORE', 'LAST BACKUP: ' + (S.lastBackup || 'NEVER'))}
 <p>SAVE BACKUPS TO iCLOUD DRIVE (FILES APP). DO THIS AFTER EVERY SESSION OF WRITING.</p>
 <p>${Vault.key ? '<span class="up">BACKUPS ARE ENCRYPTED WITH YOUR PASSPHRASE.</span>' : '<span class="flag">BACKUPS ARE NOT ENCRYPTED.</span> SET A PASSPHRASE IN <span class="link" data-cmd="LOCK">LOCK</span> FIRST.'}</p>
@@ -1158,8 +1168,17 @@ SCREENS.NAME = (a, raw) => { S.fund.name = raw.replace(/^\s*NAME\s+/i, '').toUpp
 
 // ---------- actions with side effects (return false = no navigation) ----------
 const _DATA = SCREENS.DATA;
-SCREENS.DATA = ([sub]) => {
+SCREENS.DATA = ([sub, arg]) => {
   if (sub === 'BACKUP') { backup(); return false; }
+  if (sub === 'DELSTMT' && arg) {
+    const ends = arg === 'ALL' ? S.statements.map(s => s.periodEnd) : S.statements.filter(s => s.periodEnd === arg).map(s => s.periodEnd);
+    if (!ends.length) throw new Error('NO STATEMENT ' + arg);
+    const what = arg === 'ALL' ? `ALL ${ends.length} STATEMENTS` : 'THE STATEMENT ENDING ' + arg;
+    if (!confirm(`DELETE ${what}? THESES, REVIEWS, JOURNAL AND CATALYSTS ARE KEPT. POSITIONS THAT ONLY CAME FROM ${arg === 'ALL' ? 'THEM' : 'IT'} ARE REMOVED.`)) return false;
+    const dropped = deleteStatements(ends); save(); paintHeader();
+    go('DATA', false); status(`DELETED ${what}${dropped ? ' · ' + dropped + ' UNUSED POSITIONS REMOVED' : ''}`);
+    return false;
+  }
   if (sub === 'ERASE') {
     if (confirm('ERASE EVERYTHING ON THIS DEVICE? MAKE A BACKUP FIRST.') && confirm('ARE YOU SURE?')) { S = emptyState(); Sync.disconnect(); Vault.key = null; save({ quiet: true }); paintHeader(); status('ALL DATA ERASED'); return SCREENS.PORT(); }
     return false;
@@ -1322,16 +1341,35 @@ function importStatement(j) {
     s.transactions = (s.transactions || []).map((t, i) => ({ ...t, id: t.id || `${s.periodEnd}-${i}-${t.ticker || t.type}` }));
     if (s.cash == null) s.cash = s.nav - s.holdings.reduce((a, h) => a + h.qty * h.price, 0);
     for (const k of ['benchPrices', 'prices']) if (s[k]) { for (const [t, ser] of Object.entries(s[k])) S[k][t] = Object.assign(S[k][t] || {}, ser); delete s[k]; }
+    s.importedAt = new Date().toISOString();
     S.statements = S.statements.filter(x => x.periodEnd !== s.periodEnd).concat(s); n++;
     for (const h of s.holdings) if (!S.positions[h.ticker]) S.positions[h.ticker] = { ticker: h.ticker, name: h.name || '', sector: '', status: 'ACTIVE', created: today(),
       tier: ['ETF', 'FUND', 'MMF', 'BOND', 'CASH'].includes(String(h.type || '').toUpperCase()) ? 'PASSIVE' : 'UNCOVERED' };
   }
-  // positions not in the latest statement but held before -> CLOSED
-  const ls = latestStatement(), heldNow = new Set(ls.holdings.map(h => h.ticker));
+  refreshStatuses();
+  return n;
+}
+// positions not in the latest statement but held before -> CLOSED
+function refreshStatuses() {
+  const ls = latestStatement(); if (!ls) return;
+  const heldNow = new Set(ls.holdings.map(h => h.ticker));
   const everHeld = new Set(S.statements.flatMap(s => s.holdings.map(h => h.ticker)));
   for (const t of everHeld) if (!heldNow.has(t) && S.positions[t]?.status === 'ACTIVE') S.positions[t].status = 'CLOSED';
-  for (const t of heldNow) if (S.positions[t].status !== 'ACTIVE') S.positions[t].status = 'ACTIVE';
-  return n;
+  for (const t of heldNow) if (S.positions[t] && S.positions[t].status !== 'ACTIVE') S.positions[t].status = 'ACTIVE';
+}
+// Remove statements; also drop positions that only existed because of them (no notes of yours attached).
+function deleteStatements(ends) {
+  const now = new Date().toISOString();
+  for (const e of ends) S.deleted.statements[e] = now;
+  S.statements = S.statements.filter(x => !ends.includes(x.periodEnd));
+  const inData = new Set(S.statements.flatMap(s => [...s.holdings.map(h => h.ticker), ...(s.transactions || []).map(t => t.ticker).filter(Boolean)]));
+  const mine = t => S.theses.some(x => x.ticker === t) || S.reviews.some(x => x.ticker === t) || S.catalysts.some(x => x.ticker === t)
+    || S.journal.some(x => x.ticker === t) || S.events.some(x => x.ticker === t && x.source !== 'feed');
+  let dropped = 0;
+  for (const t of Object.keys(S.positions)) if (!inData.has(t) && !mine(t)) { delete S.positions[t]; dropped++; }
+  S.events = S.events.filter(x => x.source !== 'feed' || S.positions[x.ticker]);
+  refreshStatuses();
+  return dropped;
 }
 function download(name, text) {
   const blob = new Blob([text], { type: 'application/json' });

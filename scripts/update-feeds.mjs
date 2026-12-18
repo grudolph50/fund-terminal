@@ -23,7 +23,7 @@ const ymd = d => d.toISOString().slice(0, 10);
 async function readJson(path, fallback) { try { return JSON.parse(await readFile(path, 'utf8')); } catch { return fallback; } }
 async function get(url, tries = 3) {
   for (let i = 0; i < tries; i++) {
-    try { const r = await fetch(url, { headers: UA }); if (r.ok) return r; if (r.status < 500 && r.status !== 429) return r; } catch { }
+    try { const r = await fetch(url, { headers: UA, signal: AbortSignal.timeout(20000) }); if (r.ok) return r; if (r.status < 500 && r.status !== 429) return r; } catch { }
     await sleep(1500 * (i + 1));
   }
   return null;
@@ -34,7 +34,7 @@ async function yahoo(t) {
   for (const host of ['query1', 'query2']) {
     const r = await get(`https://${host}.finance.yahoo.com/v8/finance/chart/${t}?period1=${p1}&period2=${p2}&interval=1d&events=div,split`);
     if (!r || !r.ok) continue;
-    const j = await r.json().catch(() => null), res = j?.chart?.result?.[0];
+    const j = await r.json().catch(() => null); const res = j?.chart?.result?.[0];
     const ts = res?.timestamp, adj = res?.indicators?.adjclose?.[0]?.adjclose || res?.indicators?.quote?.[0]?.close;
     if (!ts || !adj) continue;
     const off = res.meta?.gmtoffset || 0, out = {};
@@ -56,6 +56,7 @@ async function prices() {
   for (const t of BENCH) {
     let s = await yahoo(t), from = 'yahoo';
     if (!s) { s = await stooq(t); from = 'stooq'; }
+    console.log(t, s ? from + ' ' + Object.keys(s).length : 'FAILED');
     if (s) { out[t] = s; src[t] = from; } else if (old.prices?.[t]) { out[t] = old.prices[t]; src[t] = 'stale'; }
     await sleep(250);
   }
@@ -73,6 +74,7 @@ async function earnings() {
     const r = await get(`https://api.nasdaq.com/api/calendar/earnings?date=${ymd(day)}`);
     const j = r && r.ok ? await r.json().catch(() => null) : null;
     if (j?.data !== undefined) okDays++;
+    if (d % 10 === 0) console.log('earnings', ymd(day), r ? r.status : 'no response', (j?.data?.rows || []).length);
     for (const row of j?.data?.rows || []) {
       const t = String(row.symbol || '').trim().toUpperCase(); if (!/^[A-Z][A-Z0-9.\-]{0,9}$/.test(t)) continue;
       const time = /pre/i.test(row.time || '') ? 'BMO' : /after/i.test(row.time || '') ? 'AMC' : '';
