@@ -415,11 +415,20 @@ async function pullFeeds() {
     const r = await fetch('data/prices.json', { cache: 'no-store' });
     if (r.ok) {
       const j = await r.json();
+      const before = Object.keys(S.benchPrices).length;
       for (const [t, ser] of Object.entries(j.prices || {})) { S.benchPrices[t] = Object.assign(S.benchPrices[t] || {}, ser); }
+      feedInfo.prices = j.updated || ''; if (Object.keys(S.benchPrices).length !== before) feedInfo.changed = true;
     }
   } catch (e) { }
+  feedInfo.at = Date.now();
   if (msg.length) { await save(); status(msg.join(' · ')); }
+  // redraw screens that show benchmark/earnings data once the feed has arrived
+  if ((msg.length || feedInfo.changed) && ['PORT', 'PERF', 'BMK', 'CASH', 'EVTS', 'DECS'].includes(current) && !formsDirty() && !LOCKED) go(current, false);
+  feedInfo.changed = false;
 }
+const feedInfo = { at: 0, prices: '', changed: false };
+// returning to the app after an hour re-checks the nightly feed
+document.addEventListener('visibilitychange', () => { if (!document.hidden && !LOCKED && Date.now() - feedInfo.at > 36e5) pullFeeds().then(paintHeader); });
 
 // ---------- router ----------
 const hist = [];
@@ -1115,7 +1124,7 @@ SCREENS.WHY = ([id, ...rest]) => {
 SCREENS.BMK = () => `
 <div class="title"><h1>BENCHMARKS</h1><span class="sub">PRIMARY BENCHMARK DRIVES PERF AND DECISION SCORING</span></div>
 <table><tr><th>ID</th><th>NAME</th><th>MIX (REBALANCED EACH PERIOD)</th><th>DATA</th><th></th></tr>
-${S.benchmarks.map(b => `<tr><td class="y">${esc(b.id)}</td><td>${esc(b.name)}</td><td>${b.mix.map(c => `${esc(c.ticker)} ${(c.weight * 100).toFixed(0)}%`).join(' / ')}</td><td>${!b.mix.every(c => benchSeries(c.ticker)) ? '<span class="flag">NO PRICES</span>' : benchIsTR(b) ? '<span class="up">OK · TOTAL RETURN</span>' : usesProxy(b) ? '<span class="c">OK · S&P INDEX, EX-DIVIDENDS</span>' : '<span class="up">OK · PRICE ONLY</span>'}</td>
+${S.benchmarks.map(b => `<tr><td class="y">${esc(b.id)}</td><td>${esc(b.name)}</td><td>${b.mix.map(c => `${esc(c.ticker)} ${(c.weight * 100).toFixed(0)}%`).join(' / ')}</td><td>${!b.mix.every(c => benchSeries(c.ticker)) ? '<span class="flag">NO PRICES — RELOAD THE APP</span>' : benchIsTR(b) ? '<span class="up">OK · TOTAL RETURN</span>' : usesProxy(b) ? '<span class="c">OK · S&P INDEX, EX-DIVIDENDS</span>' : '<span class="up">OK · PRICE ONLY</span>'}</td>
 <td>${b.id === S.primaryBench ? '<span class="verdict STRENGTHENED">PRIMARY</span>' : btn('MAKE PRIMARY', 'BMK PRIMARY ' + b.id) + ' ' + btn('DEL', 'BMK DELETE ' + b.id, 'red')}</td></tr>`).join('')}</table>
 ${bar('NEW CUSTOM BENCHMARK')}
 <form class="f" data-form="bmk"><div class="row"><div><label>ID (SHORT)</label><input name="id" required placeholder="6040" autocapitalize="characters"></div><div><label>NAME</label><input name="name" required placeholder="60/40 SPY/AGG"></div></div>
