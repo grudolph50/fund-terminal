@@ -311,11 +311,15 @@ function latestMark(t) {
   for (const d in s) if (d > bd) { bd = d; p = s[d]; }
   return p == null ? null : { date: bd, price: p };
 }
+// When an ETF's own prices are unavailable, an index level stands in (price-only: excludes dividends).
+const BENCH_PROXY = { SPY: 'FRED:SP500', VOO: 'FRED:SP500', IVV: 'FRED:SP500' };
+const benchSeries = t => S.benchPrices[t] || S.prices[t] || (BENCH_PROXY[t] && S.benchPrices[BENCH_PROXY[t]]) || null;
+const usesProxy = b => b.mix.some(c => !S.benchPrices[c.ticker] && !S.prices[c.ticker] && BENCH_PROXY[c.ticker] && S.benchPrices[BENCH_PROXY[c.ticker]]);
 function benchReturn(b, start, end) {
   if (!b) return null;
   let r = 0;
   for (const c of b.mix) {
-    const s = S.benchPrices[c.ticker] || S.prices[c.ticker];
+    const s = benchSeries(c.ticker);
     const p0 = priceAt(s, start), p1 = priceAt(s, end);
     if (p0 == null || p1 == null) return null;
     r += c.weight * (p1 / p0 - 1);
@@ -955,8 +959,9 @@ function perfCharts(H, tot, all) {
   const per = hasB ? [{ name: 'FUND', color: CC.fund, values: H.map(p => p.ret) }, { name: B.id, color: CC.bench, values: H.map(p => p.bench) }] : [{ name: 'FUND', color: CC.fund, values: H.map(p => p.ret) }];
   const ctr = all.map(t => ({ label: t, value: tot[t], cmd: t + ' POS', tip: [['TOTAL CONTRIBUTION', bps(tot[t]) + ' bps'], ['STATEMENTS HELD', String(H.filter(p => p.rows.some(r => r.ticker === t)).length)]] }))
     .concat([{ label: 'CASH/FEES', value: H.reduce((s, p) => s + p.otherContrib, 0) }]);
+  const proxyNote = hasB && usesProxy(B) ? `<p class="muted">BENCHMARK USES THE S&P 500 PRICE INDEX (DIVIDENDS EXCLUDED, ~0.1%/MONTH LOW) UNTIL ETF TOTAL-RETURN PRICES ARE AVAILABLE.</p>` : '';
   return `${bar('CUMULATIVE RETURN — FUND VS ' + esc(B.id), 'GROWTH SINCE ' + H[0].start + ' · HOVER OR TAP FOR VALUES')}
-  ${legend(lines.map(s => [s.name, s.color]))}${lineChart(dates, lines)}${note}
+  ${legend(lines.map(s => [s.name, s.color]))}${lineChart(dates, lines)}${note}${proxyNote}
   ${bar('RETURN BY STATEMENT PERIOD', 'TAP A PERIOD FOR DETAIL')}
   ${per.length > 1 ? legend(per.map(s => [s.name, s.color])) : ''}${columnChart(H.map(p => p.end), per, { cmd: d => 'PERF ' + d })}
   ${bar('CUMULATIVE CONTRIBUTION BY POSITION', 'bps OF FUND · SUM OF EVERY STATEMENT · TAP TO OPEN')}
@@ -1037,13 +1042,13 @@ SCREENS.WHY = ([id, ...rest]) => {
 SCREENS.BMK = () => `
 <div class="title"><h1>BENCHMARKS</h1><span class="sub">PRIMARY BENCHMARK DRIVES PERF AND DECISION SCORING</span></div>
 <table><tr><th>ID</th><th>NAME</th><th>MIX (REBALANCED EACH PERIOD)</th><th>DATA</th><th></th></tr>
-${S.benchmarks.map(b => `<tr><td class="y">${esc(b.id)}</td><td>${esc(b.name)}</td><td>${b.mix.map(c => `${esc(c.ticker)} ${(c.weight * 100).toFixed(0)}%`).join(' / ')}</td><td>${b.mix.every(c => S.benchPrices[c.ticker] || S.prices[c.ticker]) ? '<span class="up">OK</span>' : '<span class="flag">NO PRICES</span>'}</td>
+${S.benchmarks.map(b => `<tr><td class="y">${esc(b.id)}</td><td>${esc(b.name)}</td><td>${b.mix.map(c => `${esc(c.ticker)} ${(c.weight * 100).toFixed(0)}%`).join(' / ')}</td><td>${!b.mix.every(c => benchSeries(c.ticker)) ? '<span class="flag">NO PRICES</span>' : usesProxy(b) ? '<span class="c">OK · S&P INDEX, EX-DIVIDENDS</span>' : '<span class="up">OK</span>'}</td>
 <td>${b.id === S.primaryBench ? '<span class="verdict STRENGTHENED">PRIMARY</span>' : btn('MAKE PRIMARY', 'BMK PRIMARY ' + b.id) + ' ' + btn('DEL', 'BMK DELETE ' + b.id, 'red')}</td></tr>`).join('')}</table>
 ${bar('NEW CUSTOM BENCHMARK')}
 <form class="f" data-form="bmk"><div class="row"><div><label>ID (SHORT)</label><input name="id" required placeholder="6040" autocapitalize="characters"></div><div><label>NAME</label><input name="name" required placeholder="60/40 SPY/AGG"></div></div>
 <label>COMPONENTS — TICKER WEIGHT, COMMA SEPARATED</label><input name="mix" required placeholder="SPY 60, AGG 40" autocapitalize="characters">
 <div class="btns"><button class="key grn">ADD BENCHMARK</button></div></form>
-<p class="muted">PRICES ARRIVE NIGHTLY (DIVIDEND-ADJUSTED, SO BENCHMARKS ARE TOTAL RETURN). THE FEED CARRIES A FIXED, WHOLE-MARKET LIST — NEVER YOUR HOLDINGS. ${Object.keys(S.benchPrices).length ? 'AVAILABLE NOW: ' + Object.keys(S.benchPrices).sort().join(' ') : 'NO PRICES LOADED YET.'}</p>`;
+<p class="muted">PRICES ARRIVE NIGHTLY (DIVIDEND-ADJUSTED, SO BENCHMARKS ARE TOTAL RETURN). THE FEED CARRIES A FIXED, WHOLE-MARKET LIST — NEVER YOUR HOLDINGS. ${Object.keys(S.benchPrices).length ? 'AVAILABLE NOW: ' + Object.keys(S.benchPrices).filter(k => !k.includes(':')).sort().join(' ') + (S.benchPrices['FRED:SP500'] ? ' · S&P 500 INDEX (FALLBACK FOR SPY/VOO/IVV)' : '') : 'NO PRICES LOADED YET.'}</p>`;
 
 SCREENS.CNST = () => {
   const ts = tickers().filter(t => S.positions[t].status !== 'CLOSED');

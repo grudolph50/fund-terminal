@@ -59,25 +59,62 @@ async function stooq(t) {   // fallback: unadjusted closes
   return Object.keys(out).length ? out : null;
 }
 
+// Keyed sources (free accounts; keys live in GitHub repo secrets, never in the code)
+const TIINGO = process.env.TIINGO_API_KEY, FINNHUB = process.env.FINNHUB_API_KEY;
+async function tiingo(t) {
+  if (!TIINGO) return null;
+  const r = await get(`https://api.tiingo.com/tiingo/daily/${t}/prices?startDate=${FROM}&token=${TIINGO}`, 'tiingo');
+  const j = r && r.ok ? await r.json().catch(() => null) : null;
+  if (!Array.isArray(j) || !j.length) return null;
+  const out = {}; for (const x of j) if (x.adjClose != null) out[x.date.slice(0, 10)] = +x.adjClose.toFixed(4);
+  return out;
+}
+// FRED (St. Louis Fed): index levels, no key. Price-only (no dividends) — used as a fallback proxy.
+const FRED = { SP500: 'SP500', NASDAQCOM: 'NASDAQCOM', DJIA: 'DJIA' };
+async function fred(id) {
+  const r = await get(`https://fred.stlouisfed.org/graph/fredgraph.csv?id=${id}&cosd=${FROM}`, 'fred');
+  if (!r || !r.ok) return null;
+  const out = {}; for (const l of (await r.text()).trim().split('\n').slice(1)) { const [d, v] = l.split(','); if (v && isFinite(+v)) out[d] = +v; }
+  return Object.keys(out).length ? out : null;
+}
+
 async function prices() {
   const old = await readJson('data/prices.json', { prices: {} }), out = {}, src = {};
   for (const t of BENCH) {
-    let s = await yahoo(t), from = 'yahoo';
+    let s = await tiingo(t), from = 'tiingo';
+    if (!s) { s = await yahoo(t); from = 'yahoo'; }
     if (!s) { s = await stooq(t); from = 'stooq'; }
     console.log(t, s ? from + ' ' + Object.keys(s).length : 'FAILED');
     if (s) { out[t] = s; src[t] = from; } else if (old.prices?.[t]) { out[t] = old.prices[t]; src[t] = 'stale'; }
     await sleep(250);
   }
+  for (const [k, id] of Object.entries(FRED)) {
+    const s = await fred(id); const key = 'FRED:' + k;
+    console.log(key, s ? 'fred ' + Object.keys(s).length : 'FAILED');
+    if (s) { out[key] = s; src[key] = 'fred'; } else if (old.prices?.[key]) { out[key] = old.prices[key]; src[key] = 'stale'; }
+  }
   const ok = Object.values(src).filter(x => x !== 'stale').length;
   console.log(`prices: ${ok}/${BENCH.length} refreshed`, JSON.stringify(src));
   if (!ok) { console.log('prices: no source reachable, keeping previous file'); return; }
-  await writeFile('data/prices.json', JSON.stringify({ updated: ymd(new Date()), adjusted: 'dividend-adjusted closes (total return) where the source provides them', tickers: BENCH, prices: out }) + '\n');
+  await writeFile('data/prices.json', JSON.stringify({ updated: ymd(new Date()), adjusted: 'dividend-adjusted closes (total return) where the source provides them', tickers: BENCH, proxies: { SPY: 'FRED:SP500', VOO: 'FRED:SP500', IVV: 'FRED:SP500' }, prices: out }) + '\n');
 }
 
 async function earnings() {
   const old = await readJson('data/earnings.json', { events: [] }), ev = new Map(), start = Date.now() - 7 * 864e5;
   let okDays = 0;
-  for (let d = 0; d <= 97; d++) {
+  if (FINNHUB) for (let w = 0; w < 14; w++) {
+    const a = ymd(new Date(start + w * 7 * 864e5)), b = ymd(new Date(start + (w * 7 + 6) * 864e5));
+    const r = await get(`https://finnhub.io/api/v1/calendar/earnings?from=${a}&to=${b}&token=${FINNHUB}`, 'finnhub');
+    const j = r && r.ok ? await r.json().catch(() => null) : null;
+    if (j?.earningsCalendar) okDays += 5;
+    for (const x of j?.earningsCalendar || []) {
+      const t = String(x.symbol || '').toUpperCase(); if (!/^[A-Z][A-Z0-9.\-]{0,9}$/.test(t) || !x.date) continue;
+      ev.set(t + x.date, { ticker: t, date: x.date, time: x.hour === 'bmo' ? 'BMO' : x.hour === 'amc' ? 'AMC' : '' });
+    }
+    console.log('finnhub', a, j?.earningsCalendar ? j.earningsCalendar.length : 'no data');
+    await sleep(1200);
+  }
+  for (let d = 0; d <= 97 && !FINNHUB; d++) {
     const day = new Date(start + d * 864e5), wd = day.getUTCDay(); if (wd === 0 || wd === 6) continue;
     const r = await get(`https://api.nasdaq.com/api/calendar/earnings?date=${ymd(day)}`, 'nasdaq');
     const j = r && r.ok ? await r.json().catch(() => null) : null;
