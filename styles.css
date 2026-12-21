@@ -129,3 +129,12 @@ pre.help{color:var(--white);white-space:pre-wrap;line-height:1.45}
 #tip .tr{display:flex;align-items:center;gap:2px;line-height:1.5}
 #tip .tr span:nth-child(2){flex:1;color:var(--grey);margin-right:12px}
 #tip .tv{font-variant-numeric:tabular-nums}
+
+/* models + watch */
+.mgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 8px 16px; margin: 6px 0 10px; }
+.mchart .mct { color: var(--amber, #ffb000); font-size: 12px; margin: 4px 0 0; }
+th.est, td.est { background: rgba(42, 160, 216, 0.08); }
+.picks { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 6px 0; max-height: 260px; overflow: auto; }
+.pick { font-size: 12px; white-space: nowrap; }
+.lgd.inbar { display: inline-flex; margin: 0; }
+details summary { margin: 8px 0; cursor: pointer; }

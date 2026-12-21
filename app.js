@@ -21,7 +21,7 @@ const cls = v => v == null || !isFinite(v) || Math.abs(v) < 1e-12 ? '' : v > 0 ?
 const conv = n => n ? '■'.repeat(n) + '□'.repeat(5 - n) : '—';
 const SHORT = { INTACT: 'INTACT', STRENGTHENED: 'STRONG', WEAKENED: 'WEAK', BROKEN: 'BROKEN' };
 const ACT_CODE = { INITIATE: 'I', ADD: 'A', TRIM: 'T', EXIT: 'X' };
-const FUNCS = ['HELP', 'CASH', 'PORT', 'POS', 'NEW', 'EDIT', 'THES', 'RVW', 'JRNL', 'EVTS', 'EARN', 'PERF', 'DECS', 'WHY', 'BMK', 'CNST', 'DATA', 'BACK', 'NAME', 'DEMO', 'STAT', 'LOCK', 'QUICK', 'TRIAGE', 'SYNC', 'CAT', 'CATS'];
+const FUNCS = ['HELP', 'CASH', 'WATCH', 'OPIN', 'MODEL', 'MODELS', 'PORT', 'POS', 'NEW', 'EDIT', 'THES', 'RVW', 'JRNL', 'EVTS', 'EARN', 'PERF', 'DECS', 'WHY', 'BMK', 'CNST', 'DATA', 'BACK', 'NAME', 'DEMO', 'STAT', 'LOCK', 'QUICK', 'TRIAGE', 'SYNC', 'CAT', 'CATS'];
 
 // ---------- storage ----------
 const DB = {
@@ -56,7 +56,10 @@ const emptyState = () => ({
   benchPrices: {},        // TICKER -> {date: close}
   prices: {},             // TICKER -> {date: close}  (any ticker; feeds decision scoring after exits)
   lastBackup: null,
-  deleted: { statements: {} },   // tombstones so a deleted statement isn't merged back in by sync
+  deleted: { statements: {} },
+  opinions: [],           // dated opinions on ideas/positions: {id,ticker,date,stance,conviction,text,price,priceDate}
+  models: [],             // extracted .xlsx model versions: {id,ticker,version,date,file,note,sheets,main,keys,targets}
+  modelPrefs: {},         // ticker -> {sheet, rows[]} chosen for charts   // tombstones so a deleted statement isn't merged back in by sync
   meta: {},               // {updated, device} — last local change, used when resolving sync conflicts
 });
 let S = emptyState();
@@ -114,7 +117,8 @@ const isEmptyState = x => !Object.keys(x.positions || {}).length && !(x.statemen
 function mergeStates(L, R) {
   const M = JSON.parse(JSON.stringify(L));
   const union = (a = [], b = [], key = 'id') => { const m = new Map(a.map(x => [x[key], x])); for (const x of b) if (!m.has(x[key])) m.set(x[key], x); return [...m.values()]; };
-  for (const k of ['theses', 'reviews', 'journal', 'events', 'benchmarks', 'catalysts']) M[k] = union(L[k], R[k]);
+  for (const k of ['theses', 'reviews', 'journal', 'events', 'benchmarks', 'catalysts', 'opinions', 'models']) M[k] = union(L[k], R[k]);
+  M.modelPrefs = { ...(R.modelPrefs || {}), ...(L.modelPrefs || {}) };
   const tomb = { ...((R.deleted || {}).statements || {}) };
   for (const [k, v] of Object.entries((L.deleted || {}).statements || {})) if (!tomb[k] || v > tomb[k]) tomb[k] = v;
   M.deleted = { ...(M.deleted || {}), statements: tomb };
@@ -273,6 +277,9 @@ const reviewDue = t => { const d = TIERS[tierOf(t)].review; if (!d || S.position
 const tierBadge = t => { const x = tierOf(t), th = currentThesis(t); return x === 'FULL' ? `<span class="tag">FULL</span>v${th?.version || 0}` : x === 'QUICK' ? '<span class="tag">QUICK</span>' : x === 'PASSIVE' ? '<span class="muted">PASSIVE</span>' : '<span class="muted">—</span>'; };
 function migrate() {
   S.deleted ||= {}; S.deleted.statements ||= {};
+  S.opinions ||= []; S.models ||= []; S.modelPrefs ||= {};
+  // full benchmark price history now lives in memory (FEEDP), not in saved data — drop old copies
+  for (const [t, ser] of Object.entries(S.benchPrices || {})) if (Object.keys(ser).length > 60) delete S.benchPrices[t];
   for (const t of Object.keys(S.positions)) {
     const p = S.positions[t]; if (p.tier) continue;
     const th = S.theses.filter(x => x.ticker === t).pop();
@@ -302,7 +309,7 @@ function priceAt(series, date, maxStale = 10) {
 }
 // every price we know for a ticker: statement marks + price feed + benchmark feed
 function markSeries(t) {
-  const s = Object.assign({}, S.benchPrices[t] || {}, S.prices[t] || {});
+  const s = Object.assign({}, FEEDP[t] || {}, S.benchPrices[t] || {}, S.prices[t] || {});
   for (const st of S.statements) for (const h of st.holdings || []) if (h.ticker === t && h.price) s[st.periodEnd] = h.price;
   return s;
 }
@@ -315,9 +322,9 @@ function latestMark(t) {
 // S&P 500 trackers use the S&P 500 total-return index when the feed has it (dividends included, like the fund's
 // own returns); otherwise the ETF's own closes, then a price-only index as a last resort.
 const TR_FOR = { SPY: 'TR:SP500', VOO: 'TR:SP500', IVV: 'TR:SP500' }, PX_PROXY = { SPY: 'FRED:SP500', VOO: 'FRED:SP500', IVV: 'FRED:SP500' };
-const benchSeries = t => (TR_FOR[t] && S.benchPrices[TR_FOR[t]]) || S.benchPrices[t] || S.prices[t] || (PX_PROXY[t] && S.benchPrices[PX_PROXY[t]]) || null;
-const usesProxy = b => b.mix.some(c => !(TR_FOR[c.ticker] && S.benchPrices[TR_FOR[c.ticker]]) && !S.benchPrices[c.ticker] && !S.prices[c.ticker] && PX_PROXY[c.ticker] && S.benchPrices[PX_PROXY[c.ticker]]);
-const benchIsTR = b => b.mix.every(c => TR_FOR[c.ticker] && S.benchPrices[TR_FOR[c.ticker]]);
+const benchSeries = t => (TR_FOR[t] && bp(TR_FOR[t])) || bp(t) || S.prices[t] || (PX_PROXY[t] && bp(PX_PROXY[t])) || null;
+const usesProxy = b => b.mix.some(c => !(TR_FOR[c.ticker] && bp(TR_FOR[c.ticker])) && !bp(c.ticker) && !S.prices[c.ticker] && PX_PROXY[c.ticker] && bp(PX_PROXY[c.ticker]));
+const benchIsTR = b => b.mix.every(c => TR_FOR[c.ticker] && bp(TR_FOR[c.ticker]));
 function benchReturn(b, start, end) {
   if (!b) return null;
   let r = 0;
@@ -415,9 +422,9 @@ async function pullFeeds() {
     const r = await fetch('data/prices.json', { cache: 'no-store' });
     if (r.ok) {
       const j = await r.json();
-      const before = Object.keys(S.benchPrices).length;
-      for (const [t, ser] of Object.entries(j.prices || {})) { S.benchPrices[t] = Object.assign(S.benchPrices[t] || {}, ser); }
-      feedInfo.prices = j.updated || ''; if (Object.keys(S.benchPrices).length !== before) feedInfo.changed = true;
+      const before = Object.keys(FEEDP).length;
+      for (const [t, ser] of Object.entries(j.prices || {})) FEEDP[t] = ser;   // in memory only: re-fetched each launch
+      feedInfo.prices = j.updated || ''; if (Object.keys(FEEDP).length !== before) feedInfo.changed = true;
     }
   } catch (e) { }
   try {
@@ -432,6 +439,12 @@ async function pullFeeds() {
         const ser = S.benchPrices[t] ||= {}; if (ser[d] !== px) { ser[d] = px; n++; }
       }
       feedInfo.quotes = d; if (n) feedInfo.changed = true;
+      // "price then" = the latest close at the time (within 5 days before), else the first close after
+      const addDays = (ymdStr, n) => ymd(new Date(Date.parse(ymdStr) + n * 864e5));
+      let filled = 0;
+      for (const t of watchList()) { const p = S.positions[t], px = j.closes?.[t]; if (!p.addedPrice && px && d >= addDays(p.added || p.created, -5)) { p.addedPrice = px; p.addedPriceDate = d; filled++; } }
+      for (const o of S.opinions) { const px = j.closes?.[o.ticker]; if (!o.price && px && d >= addDays(o.date, -5)) { o.price = px; o.priceDate = d; filled++; } }
+      if (filled) { msg.push(filled + ' IDEA PRICES RECORDED'); }
     }
   } catch (e) { }
   feedInfo.at = Date.now();
@@ -441,6 +454,8 @@ async function pullFeeds() {
   feedInfo.changed = false;
 }
 const feedInfo = { at: 0, prices: '', changed: false };
+const FEEDP = {};   // benchmark price history from data/prices.json (not saved, not synced)
+const bp = t => S.benchPrices[t] || FEEDP[t] ? Object.assign({}, FEEDP[t] || {}, S.benchPrices[t] || {}) : null;
 // returning to the app after an hour re-checks the nightly feed
 document.addEventListener('visibilitychange', () => { if (!document.hidden && !LOCKED && Date.now() - feedInfo.at > 36e5) pullFeeds().then(paintHeader); });
 
@@ -491,6 +506,10 @@ SCREENS.HELP = () => `
   PORT                 Fund overview: positions, conviction, weights, reviews
   PERF                 Returns vs benchmark + contribution by position, every statement
   CASH                 Cash flow by statement, dividend yield and income by holding
+  WATCH                Watch list: ideas, buy-below levels, dated opinions scored vs the benchmark
+  TICKER OPIN          Log a dated opinion (price is recorded, later scored right/wrong)
+  TICKER MODEL         Upload an .xlsx model (each upload = new version), charts + estimate revisions
+  MODELS               Every model, price target and upside
   PERF 2026-11-30      Detail for one statement period
   DECS                 Decision ledger: every INITIATE / ADD / TRIM / EXIT, scored to date
   CNST                 Consistency scorecard
@@ -572,7 +591,7 @@ SCREENS.PORT = () => {
   const ytd = chain(H.filter(p => p.end >= ytdStart).map(p => p.ret));
   const ytdB = chain(H.filter(p => p.end >= ytdStart).map(p => p.bench));
   const order = { ACTIVE: 0, WATCH: 1, CLOSED: 2 };
-  const ts = tickers().sort((a, b) => (order[S.positions[a].status] - order[S.positions[b].status]) || (((held[b]?.qty || 0) * (held[b]?.price || 0)) - ((held[a]?.qty || 0) * (held[a]?.price || 0))) || a.localeCompare(b));
+  const ts = tickers().filter(t => S.positions[t].status !== 'WATCH').sort((a, b) => (order[S.positions[a].status] - order[S.positions[b].status]) || (((held[b]?.qty || 0) * (held[b]?.price || 0)) - ((held[a]?.qty || 0) * (held[a]?.price || 0))) || a.localeCompare(b));
   const IM = incomeModel();
   const rows = ts.map(t => {
     const p = S.positions[t], th = currentThesis(t), rv = lastReview(t), ne = nextEarn(t), h = held[t];
@@ -599,7 +618,7 @@ SCREENS.PORT = () => {
   ${stat('YTD ' + esc(primaryBench()?.id || 'BMK'), ytdB != null && H.length ? pct(ytdB) : '—', cls(ytdB))}
   ${(() => { const n = S.catalysts.filter(isOverdue).length, nx = S.catalysts.filter(c => c.status === 'PENDING' && !isOverdue(c)).sort((a, b) => a.expected.localeCompare(b.expected))[0];
     return stat('<span class="link" data-cmd="CATS">CATALYSTS</span>', n ? `<span class="dn link" data-cmd="CATS">${n} OVERDUE</span>` : nx ? `<span class="link" data-cmd="CAT ${nx.id}">${nx.ticker} ${whenLabel(nx)}</span>` : '—'); })()}
-  ${stat('ACTIVE / WATCH', ts.filter(t => S.positions[t].status === 'ACTIVE').length + ' / ' + ts.filter(t => S.positions[t].status === 'WATCH').length)}
+  ${stat('ACTIVE / <span class="link" data-cmd="WATCH">WATCH</span>', ts.filter(t => S.positions[t].status === 'ACTIVE').length + ' / ' + watchList().length)}
   ${stat('CASH', ls ? fmt$(ls.cash) : '—')}
   ${(() => { const I = incomeModel(); return I ? stat('<span class="link" data-cmd="CASH">DIV YIELD' + (I.est ? ' (EST)' : '') + '</span>', `<span class="link" data-cmd="CASH">${pct(I.yld, 2).replace('+', '')}</span>`) + stat('EST. ANNUAL INCOME', fmt$(I.income)) : ''; })()}
 </div>
@@ -607,6 +626,7 @@ ${(() => { const F = cashFlows().filter(f => !f.baseline); if (!F.length) return
   const T = k => F.reduce((a, f) => a + f[k], 0);
   return `${bar('CASH FLOW SINCE ' + F[0].start, btn('DETAIL', 'CASH'))}<div class="stats">${stat('MONEY ADDED', fmt$(T('dep')))}${stat('WITHDRAWN', fmt$(T('wd')))}${stat('DIVIDENDS', fmt$(T('div'), 2), 'up')}${stat('INTEREST', fmt$(T('int'), 2))}${stat('FEES', fmt$(T('fee'), 2), T('fee') < 0 ? 'dn' : '')}${stat('BOUGHT', fmt$(-T('buy')))}${stat('SOLD', fmt$(T('sell')))}</div>`; })()}
 ${(() => { const u = ts.filter(t => tierOf(t) === 'UNCOVERED' && S.positions[t].status === 'ACTIVE').length; return u ? `<p class="c">${u} POSITION${u > 1 ? 'S' : ''} NOT CLASSIFIED YET — PERFORMANCE IS TRACKED EITHER WAY. <span class="link" data-cmd="TRIAGE">[ TRIAGE IN ONE SCREEN ]</span></p>` : ''; })()}
+${watchList().length ? `<p><span class="link" data-cmd="WATCH">${watchList().length} IDEA${watchList().length > 1 ? 'S' : ''} ON THE WATCH LIST →</span></p>` : ''}
 ${bar('POSITIONS', btn('TRIAGE', 'TRIAGE') + ' ' + btn('+ QUICK', 'QUICK') + ' ' + btn('+ FULL', 'NEW', 'grn'))}
 ${ts.length ? `<div class="scrollx"><table><tr><th>TKR</th><th>NAME</th><th>STATUS</th><th>CONV</th><th class="n">TGT WT</th><th class="n">ACT WT</th><th class="n">CTR bps</th><th class="n">YIELD</th><th>COVERAGE</th><th>LAST REVIEW</th><th>NEXT EARN</th></tr>${rows}</table></div>`
       : `<p class="muted">NO POSITIONS YET. TYPE <span class="y">NEW TICKER</span> TO UNDERWRITE ONE, OR <span class="link" data-cmd="DEMO">DEMO</span> TO EXPLORE WITH SAMPLE DATA.</p>`}`;
@@ -656,7 +676,7 @@ SCREENS.POS = ([t]) => {
   const up = th?.target && lm ? th.target / lm.price - 1 : null;
   return `
 <div class="title"><h1>${t}</h1><span class="w">${esc(p.name || '')}</span><span class="sub">${esc(p.sector || '')} · ${p.status}</span>
-  <span style="margin-left:auto" class="btns">${btn('EDIT THESIS', t + ' EDIT')}${btn('REVIEW', t + ' RVW')}${btn('HISTORY', t + ' THES')}${btn('EARNINGS', t + ' EARN')}${btn('STATUS', t + ' STAT')}</span></div>
+  <span style="margin-left:auto" class="btns">${btn('EDIT THESIS', t + ' EDIT')}${btn('REVIEW', t + ' RVW')}${btn('HISTORY', t + ' THES')}${btn('EARNINGS', t + ' EARN')}${btn('OPINION', t + ' OPIN')}${btn('MODEL', t + ' MODEL')}${btn('STATUS', t + ' STAT')}</span></div>
 <div class="grid2"><div>
   ${bar('INVESTMENT MEMO · ' + tierOf(t), th ? 'v' + th.version + ' · ' + th.date : '')}
   ${tierOf(t) === 'UNCOVERED' && !th ? `<p class="c">NOT UNDERWRITTEN — PERFORMANCE, CONTRIBUTION AND DECISIONS ARE STILL TRACKED BELOW.</p><div class="btns">${btn('QUICK NOTE (20 SEC)', 'QUICK ' + t, 'grn')}${btn('FULL UNDERWRITE', t + ' EDIT')}${btn('MARK PASSIVE / ETF', 'QUICK ' + t + ' PASSIVE')}</div>`
@@ -682,6 +702,10 @@ SCREENS.POS = ([t]) => {
   ${bar('CONTRIBUTION BY STATEMENT', 'bps OF FUND')}
   ${per.length > 1 ? columnChart(per.map(x => x.end), [{ name: t, values: per.map(x => x.r.contrib) }], { h: 160, w: 470, fmt: bpsTick, tip: v => bps(v) + ' bps', polar: true, cmd: d => 'PERF ' + d }) : ''}
   ${per.length ? `<table><tr><th>PERIOD</th><th class="n">P&L</th><th class="n">bps</th><th>ACTIONS</th></tr>${per.slice().reverse().map(x => `<tr data-cmd="PERF ${x.end}"><td>${x.end}</td><td class="n ${cls(x.r.pnl)}">${fmt$(x.r.pnl)}</td><td class="n ${cls(x.r.contrib)}">${bps(x.r.contrib)}</td><td>${x.r.actions.map(act).join('')}</td></tr>`).join('')}</table>` : '<p class="muted">NO STATEMENT DATA YET.</p>'}
+  ${(() => { const m = latestModel(t); if (!m) return ''; const tg = m.targets?.[0]?.value, u = tg && lm ? tg / lm.price - 1 : null, { sheet, rows } = modelView(m);
+    return bar('MODEL v' + m.version + ' · ' + m.date, btn('OPEN', t + ' MODEL')) + `<div class="stats">${stat('PRICE TARGET', tg ? fmt$(tg, 2) : '—')}${stat('UPSIDE', pct(u, 1), cls(u))}${rows.slice(0, 3).map(r => { const i = sheet.periods.findIndex(p => p.est); return i < 0 ? '' : stat(esc(r.label.slice(0, 18)) + ' ' + esc(sheet.periods[i].label), fmtM(r.values[i], r.label)); }).join('')}</div>`; })()}
+  ${bar('OPINIONS', btn('+', t + ' OPIN', 'grn'))}
+  ${opinionsFor(t).length ? `<table>${opinionsFor(t).slice().reverse().slice(0, 6).map(o => { const sc = scoreOpinion(o); return `<tr data-cmd="${t} OPIN"><td style="white-space:nowrap">${o.date}<br>${stanceTag(o.stance)}</td><td>${esc(o.text)}<br><span class="muted">${o.price ? 'AT ' + fmt$(o.price, 2) : ''}${sc.rel != null ? ' · VS ' + esc(primaryBench().id) + ' ' : ''}</span>${sc.rel != null ? `<span class="${cls(sc.rel)}">${pct(sc.rel, 1)}</span>` : ''}${sc.right == null ? '' : sc.right ? ' <span class="up">✓</span>' : ' <span class="dn">✗</span>'}</td></tr>`; }).join('')}</table>` : `<p class="muted">NO OPINIONS LOGGED. <span class="link" data-cmd="${t} OPIN">ADD ONE</span></p>`}
   ${bar('DECISIONS')}
   ${decs.length ? decTable(decs, true) : '<p class="muted">NO TRADES RECORDED.</p>'}
 </div></div>`;
@@ -958,19 +982,19 @@ function lineChart(dates, series, { h = 250, fmt = pctTick, tip = pct } = {}) {
 }
 
 // Grouped columns per period. series: [{name,color,values}]; polar=true colors by sign instead.
-function columnChart(labels, series, { h = 190, w = 720, fmt = pctTick, tip = pct, cmd = null, polar = false } = {}) {
+function columnChart(labels, series, { h = 190, w = 720, fmt = pctTick, tip = pct, cmd = null, polar = false, colorAt = null, rawLabels = false, tipExtra = null } = {}) {
   const id = 'c' + (++chartSeq), W = w, L = 50, R = 12, T = 12, B = 24, H = h, n = labels.length;
   const vals = series.flatMap(s => s.values).filter(v => v != null).concat(0);
   const ticks = niceTicks(Math.min(...vals), Math.max(...vals)), lo = ticks[0], hi = ticks[ticks.length - 1];
   const Y = v => T + (hi - v) / (hi - lo) * (H - T - B);
   const band = (W - L - R) / n, k = series.length, bw = Math.max(2, Math.min(24, (band * 0.72 - 2 * (k - 1)) / k)), gw = k * bw + 2 * (k - 1);
   let g = ticks.map(v => `<line x1="${L}" x2="${W - R}" y1="${r1(Y(v))}" y2="${r1(Y(v))}" stroke="${v === 0 ? CC.zero : CC.grid}" stroke-width="1"/><text x="${L - 6}" y="${r1(Y(v) + 4)}" text-anchor="end" fill="${CC.ink2}">${fmt(v)}</text>`).join('');
-  const span = n > 1 ? days(labels[0], labels[n - 1]) : 0;
-  g += pickTicks(n, 8).map(i => `<text x="${r1(L + band * (i + 0.5))}" y="${H - 6}" text-anchor="middle" fill="${CC.ink2}">${dateTick(labels[i], span)}</text>`).join('');
+  const span = !rawLabels && n > 1 ? days(labels[0], labels[n - 1]) : 0;
+  g += pickTicks(n, 8).map(i => `<text x="${r1(L + band * (i + 0.5))}" y="${H - 6}" text-anchor="middle" fill="${CC.ink2}">${rawLabels ? esc(labels[i]) : dateTick(labels[i], span)}</text>`).join('');
   labels.forEach((lab, i) => {
     const x0 = L + band * (i + 0.5) - gw / 2;
-    series.forEach((s, j) => { const v = s.values[i]; if (v == null) return; g += `<path d="${colPath(x0 + j * (bw + 2), bw, Y(0), Y(v))}" fill="${polar ? (v >= 0 ? CC.gain : CC.loss) : s.color}"/>`; });
-    const t = tipRows(lab, series.map(s => [s.name, tip(s.values[i]), polar ? null : s.color]).concat(k === 2 && series[0].values[i] != null && series[1].values[i] != null ? [['EXCESS', tip(series[0].values[i] - series[1].values[i])]] : []));
+    series.forEach((s, j) => { const v = s.values[i]; if (v == null) return; g += `<path d="${colPath(x0 + j * (bw + 2), bw, Y(0), Y(v))}" fill="${polar ? (v >= 0 ? CC.gain : CC.loss) : colorAt ? colorAt(i) : s.color}"/>`; });
+    const t = tipRows(lab, series.map(s => [s.name, tip(s.values[i]), polar ? null : colorAt ? colorAt(i) : s.color]).concat(tipExtra ? tipExtra(i) : []).concat(k === 2 && series[0].values[i] != null && series[1].values[i] != null ? [['EXCESS', tip(series[0].values[i] - series[1].values[i])]] : []));
     g += `<rect class="hit" x="${r1(L + band * i)}" y="0" width="${r1(band)}" height="${H}" fill="transparent" data-tip="${esc(t)}"${cmd ? ` data-cmd="${esc(cmd(lab))}"` : ''}/>`;
   });
   return `<svg class="chart" data-chart="${id}" viewBox="0 0 ${W} ${H}" role="img" aria-label="${esc(series.map(s => s.name).join(' vs '))} by period">${g}</svg>`;
@@ -1040,6 +1064,176 @@ SCREENS.CASH = () => {
   <div class="scrollx"><table><tr><th>TKR</th><th class="n">SHARES</th><th class="n">PRICE</th><th class="n">DIV/SHARE (12M)</th><th class="n">YIELD</th><th class="n">EST. ANNUAL</th><th class="n">% OF INCOME</th><th>BASIS</th></tr>
   ${I.rows.map(r => `<tr data-cmd="${r.ticker} POS"><td class="y">${r.ticker}</td><td class="n">${fmtN(r.qty, r.qty % 1 ? 3 : 0)}</td><td class="n">${fmt$(r.price, 2)}</td><td class="n">${r.dps != null ? fmt$(r.dps, 2) : '—'}</td><td class="n">${r.yld != null ? (r.yld * 100).toFixed(2) + '%' : '—'}</td><td class="n">${r.income != null ? fmt$(r.income, 2) : '—'}</td><td class="n">${r.income && I.income ? (r.income / I.income * 100).toFixed(1) + '%' : '—'}</td><td class="muted">${r.dps === 0 ? 'NONE' : r.basis || 'NO DATA'}</td></tr>`).join('')}
   <tr><td class="y">FUND</td><td colspan="3"></td><td class="n">${pct(I.yld).replace('+', '')}</td><td class="n">${fmt$(I.income, 2)}</td><td></td><td class="muted">OF NAV ${fmt$(latestStatement().nav)}</td></tr></table></div>`;
+};
+
+// ---------- WATCH LIST & OPINIONS ----------
+const STANCES = ['BULLISH', 'NEUTRAL', 'BEARISH'];
+const opinionsFor = t => S.opinions.filter(o => o.ticker === t).sort((a, b) => a.date.localeCompare(b.date) || a.id.localeCompare(b.id));
+const watchList = () => tickers().filter(t => S.positions[t].status === 'WATCH');
+const benchSince = d => { const lm = latestMark('SPY') || latestMark('TR:SP500'); return d && lm ? benchReturn(primaryBench(), d, lm.date) : null; };
+function scoreOpinion(o) {
+  const lm = latestMark(o.ticker); if (!o.price || !lm || lm.date <= o.date) return { move: null };
+  const move = lm.price / o.price - 1, b = benchReturn(primaryBench(), o.priceDate || o.date, lm.date), rel = b == null ? null : move - b;
+  const sign = o.stance === 'BULLISH' ? 1 : o.stance === 'BEARISH' ? -1 : 0;
+  return { move, rel, now: lm.price, right: sign && rel != null ? sign * rel > 0 : null };
+}
+const stanceTag = s => s ? `<span class="verdict ${s === 'BULLISH' ? 'STRENGTHENED' : s === 'BEARISH' ? 'BROKEN' : 'INTACT'}">${s}</span>` : '';
+function opinionTable(list, withTicker) {
+  return `<div class="scrollx"><table><tr><th>DATE</th>${withTicker ? '<th>TKR</th>' : ''}<th>STANCE</th><th>CONV</th><th class="n">PRICE THEN</th><th class="n">NOW</th><th class="n">MOVE</th><th class="n">VS ${esc(primaryBench().id)}</th><th>CALL</th><th>OPINION</th></tr>
+  ${list.map(o => { const s = scoreOpinion(o); return `<tr data-cmd="${o.ticker} OPIN"><td style="white-space:nowrap">${o.date}</td>${withTicker ? `<td class="y">${o.ticker}</td>` : ''}<td>${stanceTag(o.stance)}</td><td class="conv">${conv(o.conviction)}</td>
+    <td class="n">${o.price ? fmt$(o.price, 2) : '—'}</td><td class="n">${s.now != null ? fmt$(s.now, 2) : '—'}</td><td class="n ${cls(s.move)}">${pct(s.move, 1)}</td><td class="n ${cls(s.rel)}">${pct(s.rel, 1)}</td>
+    <td>${s.right == null ? '<span class="muted">—</span>' : s.right ? '<span class="up">✓ RIGHT</span>' : '<span class="dn">✗ WRONG</span>'}</td><td>${esc(o.text)}</td></tr>`; }).join('')}</table></div>`;
+}
+SCREENS.WATCH = () => {
+  const ts = watchList();
+  const rows = ts.map(t => {
+    const p = S.positions[t], ops = opinionsFor(t), last = ops[ops.length - 1], lm = latestMark(t), ne = nextEarn(t), m = latestModel(t);
+    const move = p.addedPrice && lm ? lm.price / p.addedPrice - 1 : null, b = p.addedPrice && lm ? benchReturn(primaryBench(), p.addedPriceDate || p.added, lm.date) : null;
+    const gap = p.buyBelow && lm ? lm.price / p.buyBelow - 1 : null;
+    return `<tr data-cmd="${t} POS"><td class="y">${t}</td><td>${esc(p.name || '')}</td><td style="white-space:nowrap">${p.added || p.created || '—'}</td>
+      <td class="n">${p.addedPrice ? fmt$(p.addedPrice, 2) : '—'}</td><td class="n">${lm ? fmt$(lm.price, 2) : '—'}</td><td class="n ${cls(move)}">${pct(move, 1)}</td><td class="n ${cls(move != null && b != null ? move - b : null)}">${move != null && b != null ? pct(move - b, 1) : '—'}</td>
+      <td class="n">${p.buyBelow ? fmt$(p.buyBelow, 2) : '—'}</td><td class="n">${gap == null ? '—' : gap <= 0 ? '<span class="up">IN RANGE</span>' : '+' + (gap * 100).toFixed(1) + '%'}</td>
+      <td>${last ? stanceTag(last.stance) : '—'}</td><td class="conv">${conv(last?.conviction)}</td><td>${last ? `<span class="muted">${last.date}</span> ${esc(last.text.slice(0, 50))}${last.text.length > 50 ? '…' : ''}` : '—'}</td>
+      <td>${ne ? `<span class="c">${ne.date}</span>` : '—'}</td><td>${m ? `<span class="link" data-cmd="${t} MODEL">v${m.version}</span>` : '—'}</td></tr>`;
+  }).join('');
+  return `<div class="title"><h1>WATCH LIST</h1><span class="sub">IDEAS NOT (YET) OWNED · PRICES FROM THE NIGHTLY WHOLE-MARKET FEED</span></div>
+  <div class="stats">${stat('IDEAS', ts.length)}${stat('IN BUY RANGE', ts.filter(t => { const p = S.positions[t], lm = latestMark(t); return p.buyBelow && lm && lm.price <= p.buyBelow; }).length)}${stat('OPINIONS LOGGED', S.opinions.length)}
+  ${(() => { const sc = S.opinions.map(scoreOpinion).filter(s => s.right != null); return stat('OPINION HIT RATE', sc.length ? Math.round(sc.filter(s => s.right).length / sc.length * 100) + '% (' + sc.length + ')' : '—'); })()}</div>
+  ${bar('IDEAS', 'TAP A ROW FOR THE FULL PAGE')}
+  ${ts.length ? `<div class="scrollx"><table><tr><th>TKR</th><th>NAME</th><th>ADDED</th><th class="n">PRICE THEN</th><th class="n">NOW</th><th class="n">MOVE</th><th class="n">VS ${esc(primaryBench().id)}</th><th class="n">BUY BELOW</th><th class="n">GAP</th><th>STANCE</th><th>CONV</th><th>LATEST OPINION</th><th>EARN</th><th>MODEL</th></tr>${rows}</table></div>` : '<p class="muted">NO IDEAS YET. ADD ONE BELOW.</p>'}
+  ${bar('ADD AN IDEA')}
+  <form class="f" data-form="watchadd"><div class="row"><div><label>TICKER</label><input name="ticker" required autocapitalize="characters"></div><div><label>NAME (OPTIONAL)</label><input name="name"></div>
+  <div><label>STANCE</label><select name="stance">${STANCES.map(s => `<option>${s}</option>`).join('')}</select></div><div><label>CONVICTION</label><select name="conviction"><option value="">—</option>${[1, 2, 3, 4, 5].map(n => `<option>${n}</option>`).join('')}</select></div>
+  <div><label>BUY BELOW $ (OPTIONAL)</label><input name="buyBelow" inputmode="decimal"></div></div>
+  <label>MY OPINION — WHY IT'S INTERESTING, WHAT I'D NEED TO SEE</label><textarea name="text" required></textarea>
+  <div class="btns"><button class="key grn">ADD TO WATCH LIST</button></div></form>
+  ${S.opinions.length ? bar('ALL OPINIONS', 'NEWEST FIRST · ✓/✗ = DID THE STOCK BEAT THE BENCHMARK IN THE DIRECTION YOU CALLED') + opinionTable(S.opinions.slice().sort((a, b) => b.date.localeCompare(a.date)).slice(0, 40), true) : ''}
+  <p class="muted">PRICE THEN IS FILLED FROM THE NIGHTLY CLOSE AFTER YOU ADD THE IDEA. WHEN YOU BUY IT, THE NEXT STATEMENT MOVES IT TO ACTIVE AUTOMATICALLY — YOUR OPINIONS STAY WITH IT.</p>`;
+};
+SCREENS.OPIN = ([t]) => {
+  need(t); const p = S.positions[t], ops = opinionsFor(t), lm = latestMark(t);
+  return `<div class="title"><h1>${t} — OPINIONS</h1><span class="w">${esc(p.name || '')}</span><span class="sub">${p.status}${lm ? ' · LAST ' + fmt$(lm.price, 2) + ' (' + lm.date + ')' : ''}</span></div>
+  <form class="f" data-form="opin" data-ticker="${t}"><div class="row"><div><label>STANCE</label><select name="stance">${STANCES.map(s => `<option ${ops[ops.length - 1]?.stance === s ? 'selected' : ''}>${s}</option>`).join('')}</select></div>
+  <div><label>CONVICTION</label><select name="conviction"><option value="">—</option>${[1, 2, 3, 4, 5].map(n => `<option ${ops[ops.length - 1]?.conviction === n ? 'selected' : ''}>${n}</option>`).join('')}</select></div>
+  <div><label>BUY BELOW $</label><input name="buyBelow" inputmode="decimal" value="${p.buyBelow ?? ''}"></div></div>
+  <label>OPINION (DATED, PRICE RECORDED)</label><textarea name="text" required autofocus></textarea>
+  <div class="btns"><button class="key grn">LOG OPINION</button>${p.status === 'WATCH' ? btn('UNDERWRITE (FULL MEMO)', t + ' EDIT') + btn('DROP FROM WATCH LIST', 'WATCH DROP ' + t, 'red') : ''}${btn('BACK', 'BACK', 'red')}</div></form>
+  ${ops.length ? bar('HISTORY') + opinionTable(ops.slice().reverse(), false) : ''}`;
+};
+const _WATCH = SCREENS.WATCH;
+SCREENS.WATCH = ([sub, t]) => {
+  if (sub === 'DROP' && t && S.positions[t]) {
+    if (!confirm('DROP ' + t + ' FROM THE WATCH LIST? ITS OPINIONS ARE KEPT.')) return false;
+    S.positions[t].status = 'CLOSED'; S.opinions.push({ id: uid(), ticker: t, date: today(), stance: 'NEUTRAL', text: 'DROPPED FROM WATCH LIST', price: latestMark(t)?.price || null, priceDate: latestMark(t)?.date || null }); save(); go('WATCH', false); status(t + ' DROPPED'); return false;
+  }
+  return _WATCH();
+};
+
+// ---------- FINANCIAL MODELS (.xlsx) ----------
+const modelsFor = t => S.models.filter(m => m.ticker === t).sort((a, b) => a.version - b.version);
+const latestModel = t => { const m = modelsFor(t); return m[m.length - 1] || null; };
+const isPctRow = l => /%|margin|growth|rate|yield|y\/y|yoy|return on|roic|roe/i.test(l);
+const fmtTk = label => v => isPctRow(label) && Math.abs(v) <= 2 ? Math.round(v * 100) + '%' : Math.abs(v) >= 1e9 ? (v / 1e9).toFixed(1).replace(/\.0$/, '') + 'B' : Math.abs(v) >= 1e6 ? (v / 1e6).toFixed(1).replace(/\.0$/, '') + 'M' : Math.abs(v) >= 1e4 ? Math.round(v / 1e3) + 'K' : Math.abs(v) >= 100 ? Math.round(v).toLocaleString('en-US') : +v.toFixed(2) + '';
+const fmtM = (v, label, vals) => {
+  if (v == null || !isFinite(v)) return '—';
+  if (isPctRow(label) && Math.abs(v) <= 2) return (v * 100).toFixed(1) + '%';
+  const mx = Math.max(...(vals || [v]).filter(x => x != null && isFinite(x)).map(Math.abs)), d = mx < 50 ? 2 : mx < 1000 ? 1 : 0;
+  return v.toLocaleString('en-US', { minimumFractionDigits: d, maximumFractionDigits: d });
+};
+function modelView(m) {
+  const pref = S.modelPrefs[m.ticker] || {};
+  const sheet = m.sheets.find(s => s.name === pref.sheet) || m.sheets.find(s => s.name === m.main) || m.sheets[0];
+  const rows = sheet ? (pref.sheet === sheet.name && pref.rows?.length ? pref.rows : m.keys.length && sheet.name === m.main ? m.keys : sheet.rows.slice(0, 4).map(r => r.label)).map(l => sheet.rows.find(r => r.label === l)).filter(Boolean) : [];
+  return { sheet, rows };
+}
+async function storeModelFile(id, buf) {
+  const s = b64(buf);
+  await DB.set('model:' + id, Vault.key ? await Vault.seal(s) : s);
+}
+async function loadModelFile(id) {
+  const rec = await DB.get('model:' + id); if (!rec) return null;
+  return unb64(typeof rec === 'string' ? rec : JSON.parse(JSON.stringify(await Vault.openWithKey(rec))));
+}
+async function uploadModel(t, file, note) {
+  if (!/\.xlsx$/i.test(file.name)) throw new Error('PLEASE UPLOAD AN .XLSX FILE (EXCEL → SAVE AS → .XLSX)');
+  if (file.size > 25e6) throw new Error('FILE TOO LARGE (25 MB MAX)');
+  const buf = await file.arrayBuffer();
+  const x = await XLSX.extract(buf, new Date().getFullYear());
+  if (!x.sheets.length) throw new Error('NO PERIOD TABLE FOUND — THE MODEL NEEDS A ROW OF YEARS OR QUARTERS (E.G. 2025A 2026E) ABOVE ITS NUMBERS');
+  const prev = latestModel(t), id = uid();
+  const m = { id, ticker: t, version: (prev?.version || 0) + 1, date: today(), file: file.name.slice(0, 80), size: file.size, note: (note || '').slice(0, 300), sheets: x.sheets, main: x.main, keys: x.keys, targets: x.targets, device: true };
+  S.models.push(m);
+  try { await storeModelFile(id, buf); } catch (e) { m.device = false; }
+  return m;
+}
+SCREENS.MODEL = ([t, sub, arg]) => {
+  need(t);
+  const ms = modelsFor(t), lm = latestMark(t);
+  if (sub === 'DELETE' && arg) {
+    const m = ms.find(x => String(x.version) === arg); if (!m) throw new Error('NO VERSION ' + arg);
+    if (!confirm(`DELETE ${t} MODEL v${m.version}? THIS CANNOT BE UNDONE.`)) return false;
+    S.models = S.models.filter(x => x.id !== m.id); DB.del('model:' + m.id); save(); go(t + ' MODEL', false); status('DELETED v' + m.version); return false;
+  }
+  if (sub === 'FILE' && arg) {
+    const m = ms.find(x => String(x.version) === arg); if (!m) throw new Error('NO VERSION ' + arg);
+    loadModelFile(m.id).then(bytes => { if (!bytes) return status('THE ORIGINAL FILE IS ON THE DEVICE IT WAS UPLOADED FROM', true);
+      const blob = new Blob([bytes], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }), a = document.createElement('a');
+      a.href = URL.createObjectURL(blob); a.download = m.file; a.click(); setTimeout(() => URL.revokeObjectURL(a.href), 5000); }).catch(e => status(e.message, true));
+    return false;
+  }
+  const m = (sub === 'V' && arg ? ms.find(x => String(x.version) === arg) : null) || ms[ms.length - 1];
+  const upload = `<div class="row"><div><label>NOTE FOR THIS VERSION (OPTIONAL)</label><input id="model-note" placeholder="E.G. POST-Q3 UPDATE, RAISED MARGINS"></div>
+    <div><label>&nbsp;</label><label class="key sm grn" style="display:inline-block;margin:0">UPLOAD .XLSX${ms.length ? ' (NEW VERSION)' : ''}<input type="file" id="f-model" data-ticker="${t}" accept=".xlsx,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet" style="display:none"></label></div></div>`;
+  const head = `<div class="title"><h1>${t} — MODEL</h1><span class="w">${esc(S.positions[t].name || '')}</span><span class="sub">${ms.length ? ms.length + ' VERSION' + (ms.length > 1 ? 'S' : '') : 'NO MODEL YET'}</span></div>`;
+  if (!m) return head + upload + `<p>UPLOAD YOUR EXCEL MODEL. THE APP READS IT ON THIS DEVICE (NOTHING IS SENT ANYWHERE), FINDS THE ESTIMATES TABLE — A ROW OF YEARS OR QUARTERS SUCH AS <span class="y">2025A 2026E 2027E</span> ABOVE LABELLED ROWS — AND CHARTS THE KEY LINES. EACH UPLOAD IS SAVED AS A NEW VERSION SO YOU CAN SEE HOW YOUR ESTIMATES CHANGE.</p>
+    <p class="muted">IT READS THE VALUES AS LAST SAVED IN EXCEL; FORMULAS AREN'T RE-CALCULATED. A PRICE TARGET IS PICKED UP FROM ANY CELL LABELLED "PRICE TARGET", "FAIR VALUE" OR "IMPLIED SHARE PRICE".</p>`;
+  const { sheet, rows } = modelView(m), prev = ms[ms.indexOf(m) - 1];
+  const tgt = m.targets?.[0], up = tgt && lm ? tgt.value / lm.price - 1 : null, ptgt = prev?.targets?.[0];
+  const P = sheet.periods;
+  const charts = rows.slice(0, 6).map(r => `<div class="mchart"><div class="mct">${esc(r.label)}</div>${columnChart(P.map(p => p.label), [{ name: r.label, values: r.values }], { h: 150, w: 470, fmt: fmtTk(r.label), tip: v => fmtM(v, r.label, r.values), colorAt: i => P[i].est ? CC.bench : CC.fund, rawLabels: true, tipExtra: i => [['TYPE', P[i].est ? 'ESTIMATE' : 'ACTUAL']] })}</div>`).join('');
+  // revisions vs the previous version: same row label + same period label
+  let rev = '';
+  if (prev) {
+    const ps = prev.sheets.find(s => s.name === sheet.name) || prev.sheets.find(s => s.name === prev.main);
+    const lines = [];
+    if (ps) for (const r of rows) {
+      const pr = ps.rows.find(x => x.label === r.label); if (!pr) continue;
+      P.forEach((p, i) => { if (!p.est) return; const j = ps.periods.findIndex(q => q.label.replace(/[AEFPB]$/, '') === p.label.replace(/[AEFPB]$/, '')); if (j < 0) return;
+        const a = pr.values[j], b = r.values[i]; if (a == null || b == null || a === b) return; lines.push({ label: r.label, period: p.label, a, b, ch: a ? b / a - 1 : null }); });
+    }
+    rev = `${bar(`ESTIMATE REVISIONS · v${prev.version} (${prev.date}) → v${m.version} (${m.date})`)}
+    ${ptgt && tgt && ptgt.value !== tgt.value ? `<p>PRICE TARGET ${fmt$(ptgt.value, 2)} → <b>${fmt$(tgt.value, 2)}</b> <span class="${cls(tgt.value - ptgt.value)}">${pct(tgt.value / ptgt.value - 1, 1)}</span></p>` : ''}
+    ${lines.length ? `<div class="scrollx"><table><tr><th>LINE</th><th>PERIOD</th><th class="n">WAS</th><th class="n">NOW</th><th class="n">CHANGE</th></tr>${lines.map(l => `<tr><td>${esc(l.label)}</td><td>${esc(l.period)}</td><td class="n">${fmtM(l.a, l.label)}</td><td class="n">${fmtM(l.b, l.label)}</td><td class="n ${cls(l.ch)}">${isPctRow(l.label) ? ((l.b - l.a) * 1e4).toFixed(0) + ' bps' : pct(l.ch, 1)}</td></tr>`).join('')}</table></div>` : '<p class="muted">NO ESTIMATE CHANGES IN THE CHARTED LINES.</p>'}`;
+  }
+  return `${head}
+  <div class="stats">${stat('VERSION', 'v' + m.version + ' · ' + m.date)}${stat('PRICE TARGET', tgt ? fmt$(tgt.value, 2) : '—')}${stat('LAST PRICE', lm ? fmt$(lm.price, 2) : '—')}${stat('UPSIDE', pct(up, 1), cls(up))}${stat('ESTIMATE PERIODS', P.filter(p => p.est).length + ' / ' + P.length)}</div>
+  ${m.note ? `<p class="c">NOTE: ${esc(m.note)}</p>` : ''}
+  ${bar('KEY LINES — ' + esc(sheet.name), legend([['ACTUAL', CC.fund], ['ESTIMATE', CC.bench]]).replace('class="lgd"', 'class="lgd inbar"'))}
+  <div class="mgrid">${charts || '<p class="muted">PICK LINES TO CHART BELOW.</p>'}</div>
+  ${bar('ESTIMATES TABLE')}
+  <div class="scrollx"><table><tr><th>LINE</th>${P.map(p => `<th class="n ${p.est ? 'est' : ''}">${esc(p.label)}</th>`).join('')}</tr>
+  ${rows.map(r => `<tr><td class="y">${esc(r.label)}</td>${r.values.map((v, i) => `<td class="n ${P[i].est ? 'est' : ''}">${fmtM(v, r.label, r.values)}</td>`).join('')}</tr>`).join('')}</table></div>
+  ${rev}
+  ${bar('CHOOSE WHAT TO CHART')}
+  <form class="f" data-form="modelprefs" data-ticker="${t}"><div class="row"><div><label>SHEET</label><select name="sheet">${m.sheets.map(s => `<option ${s.name === sheet.name ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></div></div>
+  <div class="picks">${sheet.rows.map(r => `<label class="pick"><input type="checkbox" name="row" value="${esc(r.label)}" ${rows.includes(r) ? 'checked' : ''}> ${esc(r.label)}</label>`).join('')}</div>
+  <div class="btns"><button class="key grn">SAVE CHOICES</button></div></form>
+  <details><summary class="link">FULL TABLE — ${esc(sheet.name)} (${sheet.rows.length} LINES)</summary><div class="scrollx"><table><tr><th>LINE</th>${P.map(p => `<th class="n ${p.est ? 'est' : ''}">${esc(p.label)}</th>`).join('')}</tr>
+  ${sheet.rows.map(r => `<tr><td>${esc(r.label)}</td>${r.values.map((v, i) => `<td class="n ${P[i].est ? 'est' : ''}">${fmtM(v, r.label, r.values)}</td>`).join('')}</tr>`).join('')}</table></div></details>
+  ${bar('VERSIONS')}
+  ${upload}
+  <table><tr><th>VER</th><th>DATE</th><th>FILE</th><th>NOTE</th><th class="n">TARGET</th><th></th></tr>
+  ${ms.slice().reverse().map(x => `<tr><td class="y">v${x.version}</td><td>${x.date}</td><td>${esc(x.file)}</td><td>${esc(x.note || '')}</td><td class="n">${x.targets?.[0] ? fmt$(x.targets[0].value, 2) : '—'}</td>
+    <td style="white-space:nowrap">${x === m ? '<span class="muted">VIEWING</span> ' : btn('VIEW', t + ' MODEL V ' + x.version)} ${btn('DOWNLOAD', t + ' MODEL FILE ' + x.version)} ${btn('DEL', t + ' MODEL DELETE ' + x.version, 'red')}</td></tr>`).join('')}</table>
+  <p class="muted">THE ORIGINAL .XLSX IS KEPT ON THE DEVICE YOU UPLOADED IT FROM${Vault.key ? ' (ENCRYPTED)' : ''}. THE EXTRACTED NUMBERS ARE PART OF YOUR DATA, SO THEY SYNC AND ARE INCLUDED IN BACKUPS.</p>`;
+};
+SCREENS.MODELS = () => {
+  const ts = [...new Set(S.models.map(m => m.ticker))].sort();
+  return `<div class="title"><h1>MODELS</h1><span class="sub">EVERY POSITION OR IDEA WITH AN UPLOADED .XLSX MODEL · TO ADD ONE: <span class="y">TICKER MODEL</span></span></div>
+  ${ts.length ? `<table><tr><th>TKR</th><th>STATUS</th><th class="n">VERSIONS</th><th>UPDATED</th><th class="n">TARGET</th><th class="n">LAST</th><th class="n">UPSIDE</th><th class="n">TARGET CHANGE</th></tr>
+  ${ts.map(t => { const ms = modelsFor(t), m = ms[ms.length - 1], pv = ms[ms.length - 2], tg = m.targets?.[0]?.value, ptg = pv?.targets?.[0]?.value, lm = latestMark(t), up = tg && lm ? tg / lm.price - 1 : null;
+    return `<tr data-cmd="${t} MODEL"><td class="y">${t}</td><td class="muted">${S.positions[t]?.status || ''}</td><td class="n">${ms.length}</td><td>${m.date}</td><td class="n">${tg ? fmt$(tg, 2) : '—'}</td><td class="n">${lm ? fmt$(lm.price, 2) : '—'}</td><td class="n ${cls(up)}">${pct(up, 1)}</td><td class="n ${cls(tg && ptg ? tg - ptg : null)}">${tg && ptg ? pct(tg / ptg - 1, 1) : '—'}</td></tr>`; }).join('')}</table>`
+    : '<p class="muted">NO MODELS YET. OPEN ANY POSITION OR IDEA AND TAP MODEL, OR TYPE <span class="y">TICKER MODEL</span>.</p>'}`;
 };
 
 function perfCharts(H, tot, all) {
@@ -1144,7 +1338,7 @@ ${bar('NEW CUSTOM BENCHMARK')}
 <form class="f" data-form="bmk"><div class="row"><div><label>ID (SHORT)</label><input name="id" required placeholder="6040" autocapitalize="characters"></div><div><label>NAME</label><input name="name" required placeholder="60/40 SPY/AGG"></div></div>
 <label>COMPONENTS — TICKER WEIGHT, COMMA SEPARATED</label><input name="mix" required placeholder="SPY 60, AGG 40" autocapitalize="characters">
 <div class="btns"><button class="key grn">ADD BENCHMARK</button></div></form>
-<p class="muted">PRICES ARRIVE NIGHTLY (DIVIDEND-ADJUSTED, SO BENCHMARKS ARE TOTAL RETURN). THE FEED CARRIES A FIXED, WHOLE-MARKET LIST — NEVER YOUR HOLDINGS. ${Object.keys(S.benchPrices).length ? 'AVAILABLE NOW: ' + Object.keys(S.benchPrices).filter(k => !k.includes(':')).sort().join(' ') + (S.benchPrices['TR:SP500'] ? ' · S&P 500 TOTAL RETURN INDEX (USED FOR SPY/VOO/IVV)' : '') + '. OTHER ETFS ARE PRICE-ONLY (EXCLUDE DIVIDENDS).' : 'NO PRICES LOADED YET.'}</p>`;
+<p class="muted">PRICES ARRIVE NIGHTLY (DIVIDEND-ADJUSTED, SO BENCHMARKS ARE TOTAL RETURN). THE FEED CARRIES A FIXED, WHOLE-MARKET LIST — NEVER YOUR HOLDINGS. ${Object.keys(FEEDP).length ? 'AVAILABLE NOW: ' + Object.keys(FEEDP).filter(k => !k.includes(':')).sort().join(' ') + (FEEDP['TR:SP500'] ? ' · S&P 500 TOTAL RETURN INDEX (USED FOR SPY/VOO/IVV)' : '') + '. OTHER ETFS ARE PRICE-ONLY (EXCLUDE DIVIDENDS).' : 'NO PRICES LOADED YET.'}</p>`;
 
 SCREENS.CNST = () => {
   const ts = tickers().filter(t => S.positions[t].status !== 'CLOSED');
@@ -1317,6 +1511,27 @@ SCREENS.DEMO = () => {
 // ---------- forms ----------
 function formData(f) { const o = {}; new FormData(f).forEach((v, k) => o[k] = typeof v === 'string' ? v.trim() : v); return o; }
 const FORMS = {
+  watchadd(f, o) {
+    const t = o.ticker.toUpperCase().replace(/[^A-Z0-9.\-]/g, ''); if (!t) throw new Error('TICKER REQUIRED');
+    const ex = S.positions[t];
+    if (ex && ex.status === 'ACTIVE') throw new Error(t + ' IS ALREADY A POSITION — LOG AN OPINION ON IT INSTEAD (' + t + ' OPIN)');
+    const lm = latestMark(t);
+    S.positions[t] = Object.assign(ex || { ticker: t, sector: '', created: today(), tier: 'UNCOVERED' }, { name: o.name || ex?.name || '', status: 'WATCH', added: today(), addedPrice: lm?.price || null, addedPriceDate: lm?.date || null, buyBelow: num(o.buyBelow) });
+    S.opinions.push({ id: uid(), ticker: t, date: today(), stance: o.stance, conviction: num(o.conviction), text: o.text, price: lm?.price || null, priceDate: lm?.date || null });
+    setTimeout(() => pullFeeds().then(() => { save(); if (current === 'WATCH') go('WATCH', false); }), 50);
+    return 'WATCH';
+  },
+  opin(f, o) {
+    const t = f.dataset.ticker, lm = latestMark(t);
+    if (o.buyBelow !== undefined) S.positions[t].buyBelow = num(o.buyBelow);
+    S.opinions.push({ id: uid(), ticker: t, date: today(), stance: o.stance, conviction: num(o.conviction), text: o.text, price: lm?.price || null, priceDate: lm?.date || null });
+    return t + ' OPIN';
+  },
+  modelprefs(f) {
+    const t = f.dataset.ticker, fd = new FormData(f);
+    S.modelPrefs[t] = { sheet: fd.get('sheet'), rows: fd.getAll('row').slice(0, 12) };
+    return t + ' MODEL';
+  },
   thesis(f, o) {
     const isNew = f.dataset.new === '1';
     const t = (isNew ? o.ticker : f.dataset.ticker).toUpperCase().replace(/[^A-Z0-9.\-]/g, '');
@@ -1465,7 +1680,8 @@ function deleteStatements(ends) {
   S.statements = S.statements.filter(x => !ends.includes(x.periodEnd));
   const inData = new Set(S.statements.flatMap(s => [...s.holdings.map(h => h.ticker), ...(s.transactions || []).map(t => t.ticker).filter(Boolean)]));
   const mine = t => S.theses.some(x => x.ticker === t) || S.reviews.some(x => x.ticker === t) || S.catalysts.some(x => x.ticker === t)
-    || S.journal.some(x => x.ticker === t) || S.events.some(x => x.ticker === t && x.source !== 'feed');
+    || S.journal.some(x => x.ticker === t) || S.events.some(x => x.ticker === t && x.source !== 'feed')
+    || S.opinions.some(x => x.ticker === t) || S.models.some(x => x.ticker === t) || S.positions[t]?.status === 'WATCH';
   let dropped = 0;
   for (const t of Object.keys(S.positions)) if (!inData.has(t) && !mine(t)) { delete S.positions[t]; dropped++; }
   S.events = S.events.filter(x => x.source !== 'feed' || S.positions[x.ticker]);
@@ -1582,6 +1798,12 @@ document.addEventListener('change', async e => {
     try { let n = 0; for (const file of e.target.files) n += importStatement(await readFile(file)); await save(); paintHeader(); go('PERF'); status(n + ' STATEMENT(S) IMPORTED — CHECK DECS FOR TRADES THAT NEED A RATIONALE'); pullFeeds().then(() => { save(); paintHeader(); }); }
     catch (err) { status('IMPORT FAILED: ' + err.message, true); }
   }
+  if (e.target.id === 'f-model') {
+    const t = e.target.dataset.ticker, file = e.target.files[0]; if (!file) return;
+    status('READING ' + file.name + '…');
+    try { const m = await uploadModel(t, file, $('#model-note')?.value); await save(); go(t + ' MODEL', false); status(`SAVED ${t} MODEL v${m.version} — ${m.sheets.length} TABLE${m.sheets.length > 1 ? 'S' : ''} FOUND${m.targets?.[0] ? ', PRICE TARGET ' + fmt$(m.targets[0].value, 2) : ''}`); }
+    catch (err) { status('MODEL UPLOAD FAILED: ' + err.message, true); }
+  }
   if (e.target.id === 'f-restore') {
     try {
       let j = await readFile(e.target.files[0]), opened = null;
@@ -1594,12 +1816,12 @@ document.addEventListener('change', async e => {
   }
 });
 // ---------- slash commands ----------
-const CMDS = [['PORT', 'Portfolio overview'], ['PERF', 'Performance & contribution by statement'], ['CASH', 'Cash flow, dividend yield & income'], ['DECS', 'Decision ledger'], ['CATS', 'Catalyst tracker'],
+const CMDS = [['PORT', 'Portfolio overview'], ['PERF', 'Performance & contribution by statement'], ['CASH', 'Cash flow, dividend yield & income'], ['WATCH', 'Watch list: ideas & opinions'], ['MODELS', 'Every uploaded .xlsx model'], ['DECS', 'Decision ledger'], ['CATS', 'Catalyst tracker'],
   ['EVTS', 'Calendar: earnings + catalysts'], ['JRNL', 'Strategy journal'], ['CNST', 'Consistency scorecard'], ['TRIAGE', 'Classify unclassified positions'],
   ['QUICK', 'Quick-add a position (one line)'], ['NEW', 'Full underwriting memo'], ['BMK', 'Benchmarks'], ['DATA', 'Import statements, backup, settings'],
   ['SYNC', 'Sync across devices'], ['LOCK', 'Passphrase & lock'], ['HELP', 'Every command']];
 const TICKER_FUNCS = [['POS', 'Position page'], ['EDIT', 'Revise thesis'], ['THES', 'Thesis history'], ['RVW', 'Thesis review'], ['CAT', 'Catalyst checklist'],
-  ['EARN', 'Earnings prep / debrief'], ['QUICK', 'Quick note'], ['STAT', 'Status & coverage']];
+  ['EARN', 'Earnings prep / debrief'], ['OPIN', 'Log a dated opinion'], ['MODEL', 'Upload / view .xlsx model'], ['QUICK', 'Quick note'], ['STAT', 'Status & coverage']];
 const SG = { items: [], sel: -1 };
 function suggestions(q) {
   q = q.replace(/^\/+/, '').toUpperCase().replace(/^\s+/, '');
