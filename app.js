@@ -278,6 +278,7 @@ const tierBadge = t => { const x = tierOf(t), th = currentThesis(t); return x ==
 function migrate() {
   S.deleted ||= {}; S.deleted.statements ||= {};
   S.opinions ||= []; S.models ||= []; S.modelPrefs ||= {};
+  for (const m of S.models) { m.sheets = splitFreq(m.sheets); m.targets = (m.targets || []).filter(x => !/\b(except|in (millions|thousands)|growth|margin|multiple|wacc|rate)\b|%/i.test(x.label)); }
   // full benchmark price history now lives in memory (FEEDP), not in saved data — drop old copies
   for (const [t, ser] of Object.entries(S.benchPrices || {})) if (Object.keys(ser).length > 60) delete S.benchPrices[t];
   for (const t of Object.keys(S.positions)) {
@@ -702,7 +703,7 @@ SCREENS.POS = ([t]) => {
   ${bar('CONTRIBUTION BY STATEMENT', 'bps OF FUND')}
   ${per.length > 1 ? columnChart(per.map(x => x.end), [{ name: t, values: per.map(x => x.r.contrib) }], { h: 160, w: 470, fmt: bpsTick, tip: v => bps(v) + ' bps', polar: true, cmd: d => 'PERF ' + d }) : ''}
   ${per.length ? `<table><tr><th>PERIOD</th><th class="n">P&L</th><th class="n">bps</th><th>ACTIONS</th></tr>${per.slice().reverse().map(x => `<tr data-cmd="PERF ${x.end}"><td>${x.end}</td><td class="n ${cls(x.r.pnl)}">${fmt$(x.r.pnl)}</td><td class="n ${cls(x.r.contrib)}">${bps(x.r.contrib)}</td><td>${x.r.actions.map(act).join('')}</td></tr>`).join('')}</table>` : '<p class="muted">NO STATEMENT DATA YET.</p>'}
-  ${(() => { const m = latestModel(t); if (!m) return ''; const tg = m.targets?.[0]?.value, u = tg && lm ? tg / lm.price - 1 : null, { sheet, rows } = modelView(m);
+  ${(() => { const m = latestModel(t); if (!m) return ''; const tg = modelTarget(m)?.value, u = tg && lm ? tg / lm.price - 1 : null, { sheet, rows } = modelView(m);
     return bar('MODEL v' + m.version + ' · ' + m.date, btn('OPEN', t + ' MODEL')) + `<div class="stats">${stat('PRICE TARGET', tg ? fmt$(tg, 2) : '—')}${stat('UPSIDE', pct(u, 1), cls(u))}${rows.slice(0, 3).map(r => { const i = sheet.periods.findIndex(p => p.est); return i < 0 ? '' : stat(esc(r.label.slice(0, 18)) + ' ' + esc(sheet.periods[i].label), fmtM(r.values[i], r.label)); }).join('')}</div>`; })()}
   ${bar('OPINIONS', btn('+', t + ' OPIN', 'grn'))}
   ${opinionsFor(t).length ? `<table>${opinionsFor(t).slice().reverse().slice(0, 6).map(o => { const sc = scoreOpinion(o); return `<tr data-cmd="${t} OPIN"><td style="white-space:nowrap">${o.date}<br>${stanceTag(o.stance)}</td><td>${esc(o.text)}<br><span class="muted">${o.price ? 'AT ' + fmt$(o.price, 2) : ''}${sc.rel != null ? ' · VS ' + esc(primaryBench().id) + ' ' : ''}</span>${sc.rel != null ? `<span class="${cls(sc.rel)}">${pct(sc.rel, 1)}</span>` : ''}${sc.right == null ? '' : sc.right ? ' <span class="up">✓</span>' : ' <span class="dn">✗</span>'}</td></tr>`; }).join('')}</table>` : `<p class="muted">NO OPINIONS LOGGED. <span class="link" data-cmd="${t} OPIN">ADD ONE</span></p>`}
@@ -1130,6 +1131,17 @@ SCREENS.WATCH = ([sub, t]) => {
 };
 
 // ---------- FINANCIAL MODELS (.xlsx) ----------
+// annual + quarterly columns in one sheet (older uploads) -> two tables
+function splitFreq(sheets) {
+  return sheets.flatMap(sh => {
+    const qi = sh.periods.map((p, i) => p.q ? i : -1).filter(i => i >= 0), ai = sh.periods.map((p, i) => p.q ? -1 : i).filter(i => i >= 0);
+    if (!qi.length || !ai.length) return [sh];
+    const [maj, min] = ai.length >= qi.length ? [ai, qi] : [qi, ai];
+    const pick = (idx, name) => ({ name, periods: idx.map(i => sh.periods[i]), rows: sh.rows.map(r => ({ label: r.label, values: idx.map(i => r.values[i]) })).filter(r => r.values.some(v => v != null)) });
+    return [pick(maj, sh.name), pick(min, sh.name + (maj === ai ? ' · QUARTERLY' : ' · ANNUAL'))].filter(t => t.periods.length >= 2 && t.rows.length);
+  });
+}
+const modelTarget = m => { const o = S.modelPrefs[m.ticker]?.targets?.[m.id]; return o != null ? { value: o, label: 'ENTERED BY YOU', manual: true } : m.targets?.[0] || null; };
 const modelsFor = t => S.models.filter(m => m.ticker === t).sort((a, b) => a.version - b.version);
 const latestModel = t => { const m = modelsFor(t); return m[m.length - 1] || null; };
 const isPctRow = l => /%|margin|growth|rate|yield|y\/y|yoy|return on|roic|roe/i.test(l);
@@ -1143,7 +1155,10 @@ const fmtM = (v, label, vals) => {
 function modelView(m) {
   const pref = S.modelPrefs[m.ticker] || {};
   const sheet = m.sheets.find(s => s.name === pref.sheet) || m.sheets.find(s => s.name === m.main) || m.sheets[0];
-  const rows = sheet ? (pref.sheet === sheet.name && pref.rows?.length ? pref.rows : m.keys.length && sheet.name === m.main ? m.keys : sheet.rows.slice(0, 4).map(r => r.label)).map(l => sheet.rows.find(r => r.label === l)).filter(Boolean) : [];
+  const def = () => (m.keys.length && sheet.name === m.main ? m.keys : sheet.rows.slice(0, 4).map(r => r.label));
+  const pick = ls => ls.map(l => sheet.rows.find(r => r.label === l)).filter(Boolean);
+  let rows = sheet ? pick(pref.sheet === sheet.name && pref.rows?.length ? pref.rows : def()) : [];
+  if (sheet && !rows.length) rows = pick(def());
   return { sheet, rows };
 }
 async function storeModelFile(id, buf) {
@@ -1161,7 +1176,7 @@ async function uploadModel(t, file, note) {
   const x = await XLSX.extract(buf, new Date().getFullYear());
   if (!x.sheets.length) throw new Error('NO PERIOD TABLE FOUND — THE MODEL NEEDS A ROW OF YEARS OR QUARTERS (E.G. 2025A 2026E) ABOVE ITS NUMBERS');
   const prev = latestModel(t), id = uid();
-  const m = { id, ticker: t, version: (prev?.version || 0) + 1, date: today(), file: file.name.slice(0, 80), size: file.size, note: (note || '').slice(0, 300), sheets: x.sheets, main: x.main, keys: x.keys, targets: x.targets, device: true };
+  const m = { id, ticker: t, version: (prev?.version || 0) + 1, date: today(), file: file.name.slice(0, 80), size: file.size, note: (note || '').slice(0, 300), sheets: splitFreq(x.sheets), main: x.main, keys: x.keys, targets: x.targets, device: true };
   S.models.push(m);
   try { await storeModelFile(id, buf); } catch (e) { m.device = false; }
   return m;
@@ -1173,6 +1188,16 @@ SCREENS.MODEL = ([t, sub, arg]) => {
     const m = ms.find(x => String(x.version) === arg); if (!m) throw new Error('NO VERSION ' + arg);
     if (!confirm(`DELETE ${t} MODEL v${m.version}? THIS CANNOT BE UNDONE.`)) return false;
     S.models = S.models.filter(x => x.id !== m.id); DB.del('model:' + m.id); save(); go(t + ' MODEL', false); status('DELETED v' + m.version); return false;
+  }
+  if (sub === 'RESET') { const tg = S.modelPrefs[t]?.targets; S.modelPrefs[t] = tg ? { targets: tg } : {}; save(); go(t + ' MODEL', false); status('CHART CHOICES RESET'); return false; }
+  if (sub === 'REREAD' && arg) {
+    const m = ms.find(x => String(x.version) === arg); if (!m) throw new Error('NO VERSION ' + arg);
+    loadModelFile(m.id).then(async bytes => {
+      if (!bytes) return status('THE ORIGINAL FILE IS ON THE DEVICE IT WAS UPLOADED FROM — RE-READ IT THERE, OR UPLOAD IT AGAIN', true);
+      const x = await XLSX.extract(bytes.buffer, +m.date.slice(0, 4));
+      Object.assign(m, { sheets: splitFreq(x.sheets), main: x.main, keys: x.keys, targets: x.targets }); await save(); go(t + ' MODEL', false); status('RE-READ v' + m.version + ' WITH THE LATEST READER');
+    }).catch(e => status(e.message, true));
+    return false;
   }
   if (sub === 'FILE' && arg) {
     const m = ms.find(x => String(x.version) === arg); if (!m) throw new Error('NO VERSION ' + arg);
@@ -1188,7 +1213,7 @@ SCREENS.MODEL = ([t, sub, arg]) => {
   if (!m) return head + upload + `<p>UPLOAD YOUR EXCEL MODEL. THE APP READS IT ON THIS DEVICE (NOTHING IS SENT ANYWHERE), FINDS THE ESTIMATES TABLE — A ROW OF YEARS OR QUARTERS SUCH AS <span class="y">2025A 2026E 2027E</span> ABOVE LABELLED ROWS — AND CHARTS THE KEY LINES. EACH UPLOAD IS SAVED AS A NEW VERSION SO YOU CAN SEE HOW YOUR ESTIMATES CHANGE.</p>
     <p class="muted">IT READS THE VALUES AS LAST SAVED IN EXCEL; FORMULAS AREN'T RE-CALCULATED. A PRICE TARGET IS PICKED UP FROM ANY CELL LABELLED "PRICE TARGET", "FAIR VALUE" OR "IMPLIED SHARE PRICE".</p>`;
   const { sheet, rows } = modelView(m), prev = ms[ms.indexOf(m) - 1];
-  const tgt = m.targets?.[0], up = tgt && lm ? tgt.value / lm.price - 1 : null, ptgt = prev?.targets?.[0];
+  const tgt = modelTarget(m), up = tgt && lm ? tgt.value / lm.price - 1 : null, ptgt = prev && modelTarget(prev);
   const P = sheet.periods;
   const charts = rows.slice(0, 6).map(r => `<div class="mchart"><div class="mct">${esc(r.label)}</div>${columnChart(P.map(p => p.label), [{ name: r.label, values: r.values }], { h: 150, w: 470, fmt: fmtTk(r.label), tip: v => fmtM(v, r.label, r.values), colorAt: i => P[i].est ? CC.bench : CC.fund, rawLabels: true, tipExtra: i => [['TYPE', P[i].est ? 'ESTIMATE' : 'ACTUAL']] })}</div>`).join('');
   // revisions vs the previous version: same row label + same period label
@@ -1208,6 +1233,7 @@ SCREENS.MODEL = ([t, sub, arg]) => {
   return `${head}
   <div class="stats">${stat('VERSION', 'v' + m.version + ' · ' + m.date)}${stat('PRICE TARGET', tgt ? fmt$(tgt.value, 2) : '—')}${stat('LAST PRICE', lm ? fmt$(lm.price, 2) : '—')}${stat('UPSIDE', pct(up, 1), cls(up))}${stat('ESTIMATE PERIODS', P.filter(p => p.est).length + ' / ' + P.length)}</div>
   ${m.note ? `<p class="c">NOTE: ${esc(m.note)}</p>` : ''}
+  ${tgt ? `<p class="muted">PRICE TARGET FROM: ${tgt.manual ? 'ENTERED BY YOU' : `"${esc(tgt.label)}" · ${esc(tgt.sheet)}${tgt.cell ? ' ' + tgt.cell : ''}`} — WRONG CELL? SET IT UNDER "CHOOSE WHAT TO CHART".</p>` : ''}
   ${bar('KEY LINES — ' + esc(sheet.name), legend([['ACTUAL', CC.fund], ['ESTIMATE', CC.bench]]).replace('class="lgd"', 'class="lgd inbar"'))}
   <div class="mgrid">${charts || '<p class="muted">PICK LINES TO CHART BELOW.</p>'}</div>
   ${bar('ESTIMATES TABLE')}
@@ -1215,15 +1241,17 @@ SCREENS.MODEL = ([t, sub, arg]) => {
   ${rows.map(r => `<tr><td class="y">${esc(r.label)}</td>${r.values.map((v, i) => `<td class="n ${P[i].est ? 'est' : ''}">${fmtM(v, r.label, r.values)}</td>`).join('')}</tr>`).join('')}</table></div>
   ${rev}
   ${bar('CHOOSE WHAT TO CHART')}
-  <form class="f" data-form="modelprefs" data-ticker="${t}"><div class="row"><div><label>SHEET</label><select name="sheet">${m.sheets.map(s => `<option ${s.name === sheet.name ? 'selected' : ''}>${esc(s.name)}</option>`).join('')}</select></div></div>
-  <div class="picks">${sheet.rows.map(r => `<label class="pick"><input type="checkbox" name="row" value="${esc(r.label)}" ${rows.includes(r) ? 'checked' : ''}> ${esc(r.label)}</label>`).join('')}</div>
-  <div class="btns"><button class="key grn">SAVE CHOICES</button></div></form>
+  <form class="f" data-form="modelprefs" data-ticker="${t}" data-id="${m.id}"><div class="row"><div><label>TABLE</label><select name="sheet" id="model-sheet">${m.sheets.map(s => `<option value="${esc(s.name)}" ${s.name === sheet.name ? 'selected' : ''}>${esc(s.name)} (${s.periods[0].label}–${s.periods[s.periods.length - 1].label})</option>`).join('')}</select></div>
+  <div><label>PRICE TARGET $ (BLANK = FROM MODEL${m.targets?.length ? ': ' + m.targets.slice(0, 3).map(x => fmt$(x.value, 2)).join(' / ') : ''})</label><input name="target" inputmode="decimal" value="${S.modelPrefs[t]?.targets?.[m.id] ?? ''}"></div></div>
+  <label>LINES TO CHART (UP TO 12)</label>
+  <div class="picks">${sheet.rows.map(r => `<label class="pick"><input type="checkbox" name="row" value="${esc(r.label)}" ${rows.includes(r) ? 'checked' : ''}><span>${esc(r.label)}</span></label>`).join('')}</div>
+  <div class="btns"><button class="key grn">SAVE CHOICES</button>${btn('RESET TO DEFAULT', t + ' MODEL RESET')}${btn('RE-READ FILE', t + ' MODEL REREAD ' + m.version)}</div></form>
   <details><summary class="link">FULL TABLE — ${esc(sheet.name)} (${sheet.rows.length} LINES)</summary><div class="scrollx"><table><tr><th>LINE</th>${P.map(p => `<th class="n ${p.est ? 'est' : ''}">${esc(p.label)}</th>`).join('')}</tr>
   ${sheet.rows.map(r => `<tr><td>${esc(r.label)}</td>${r.values.map((v, i) => `<td class="n ${P[i].est ? 'est' : ''}">${fmtM(v, r.label, r.values)}</td>`).join('')}</tr>`).join('')}</table></div></details>
   ${bar('VERSIONS')}
   ${upload}
   <table><tr><th>VER</th><th>DATE</th><th>FILE</th><th>NOTE</th><th class="n">TARGET</th><th></th></tr>
-  ${ms.slice().reverse().map(x => `<tr><td class="y">v${x.version}</td><td>${x.date}</td><td>${esc(x.file)}</td><td>${esc(x.note || '')}</td><td class="n">${x.targets?.[0] ? fmt$(x.targets[0].value, 2) : '—'}</td>
+  ${ms.slice().reverse().map(x => `<tr><td class="y">v${x.version}</td><td>${x.date}</td><td>${esc(x.file)}</td><td>${esc(x.note || '')}</td><td class="n">${modelTarget(x) ? fmt$(modelTarget(x).value, 2) : '—'}</td>
     <td style="white-space:nowrap">${x === m ? '<span class="muted">VIEWING</span> ' : btn('VIEW', t + ' MODEL V ' + x.version)} ${btn('DOWNLOAD', t + ' MODEL FILE ' + x.version)} ${btn('DEL', t + ' MODEL DELETE ' + x.version, 'red')}</td></tr>`).join('')}</table>
   <p class="muted">THE ORIGINAL .XLSX IS KEPT ON THE DEVICE YOU UPLOADED IT FROM${Vault.key ? ' (ENCRYPTED)' : ''}. THE EXTRACTED NUMBERS ARE PART OF YOUR DATA, SO THEY SYNC AND ARE INCLUDED IN BACKUPS.</p>`;
 };
@@ -1231,7 +1259,7 @@ SCREENS.MODELS = () => {
   const ts = [...new Set(S.models.map(m => m.ticker))].sort();
   return `<div class="title"><h1>MODELS</h1><span class="sub">EVERY POSITION OR IDEA WITH AN UPLOADED .XLSX MODEL · TO ADD ONE: <span class="y">TICKER MODEL</span></span></div>
   ${ts.length ? `<table><tr><th>TKR</th><th>STATUS</th><th class="n">VERSIONS</th><th>UPDATED</th><th class="n">TARGET</th><th class="n">LAST</th><th class="n">UPSIDE</th><th class="n">TARGET CHANGE</th></tr>
-  ${ts.map(t => { const ms = modelsFor(t), m = ms[ms.length - 1], pv = ms[ms.length - 2], tg = m.targets?.[0]?.value, ptg = pv?.targets?.[0]?.value, lm = latestMark(t), up = tg && lm ? tg / lm.price - 1 : null;
+  ${ts.map(t => { const ms = modelsFor(t), m = ms[ms.length - 1], pv = ms[ms.length - 2], tg = modelTarget(m)?.value, ptg = pv && modelTarget(pv)?.value, lm = latestMark(t), up = tg && lm ? tg / lm.price - 1 : null;
     return `<tr data-cmd="${t} MODEL"><td class="y">${t}</td><td class="muted">${S.positions[t]?.status || ''}</td><td class="n">${ms.length}</td><td>${m.date}</td><td class="n">${tg ? fmt$(tg, 2) : '—'}</td><td class="n">${lm ? fmt$(lm.price, 2) : '—'}</td><td class="n ${cls(up)}">${pct(up, 1)}</td><td class="n ${cls(tg && ptg ? tg - ptg : null)}">${tg && ptg ? pct(tg / ptg - 1, 1) : '—'}</td></tr>`; }).join('')}</table>`
     : '<p class="muted">NO MODELS YET. OPEN ANY POSITION OR IDEA AND TAP MODEL, OR TYPE <span class="y">TICKER MODEL</span>.</p>'}`;
 };
@@ -1528,8 +1556,9 @@ const FORMS = {
     return t + ' OPIN';
   },
   modelprefs(f) {
-    const t = f.dataset.ticker, fd = new FormData(f);
-    S.modelPrefs[t] = { sheet: fd.get('sheet'), rows: fd.getAll('row').slice(0, 12) };
+    const t = f.dataset.ticker, fd = new FormData(f), cur = S.modelPrefs[t] || {}, sheetName = fd.get('sheet');
+    const targets = { ...(cur.targets || {}) }, tv = num(fd.get('target')); if (tv != null && tv > 0) targets[f.dataset.id] = tv; else delete targets[f.dataset.id];
+    S.modelPrefs[t] = { sheet: sheetName, rows: sheetName === cur.sheet || !cur.sheet ? fd.getAll('row').slice(0, 12) : [], targets };
     return t + ' MODEL';
   },
   thesis(f, o) {
@@ -1794,6 +1823,10 @@ document.addEventListener('submit', async e => {
   catch (err) { status(err.message, true); }
 });
 document.addEventListener('change', async e => {
+  if (e.target.id === 'model-sheet') {
+    const f = e.target.form, t = f.dataset.ticker; S.modelPrefs[t] = { ...(S.modelPrefs[t] || {}), sheet: e.target.value, rows: [] };
+    await save(); go(t + ' MODEL', false); return;
+  }
   if (e.target.id === 'f-import') {
     try { let n = 0; for (const file of e.target.files) n += importStatement(await readFile(file)); await save(); paintHeader(); go('PERF'); status(n + ' STATEMENT(S) IMPORTED — CHECK DECS FOR TRADES THAT NEED A RATIONALE'); pullFeeds().then(() => { save(); paintHeader(); }); }
     catch (err) { status('IMPORT FAILED: ' + err.message, true); }

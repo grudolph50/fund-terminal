@@ -124,24 +124,39 @@ const XLSX = (() => {
       out.push({ label: label.replace(/\s+/g, ' ').slice(0, 60), values: values.map(v => v == null ? null : +v.toPrecision(10)) });
       if (out.length >= 250) break;
     }
-    return out.length ? { name: sheet.name, periods, rows: out } : null;
+    if (!out.length) return null;
+    // annual and quarterly columns side by side -> two tables, so charts never mix them
+    const qi = periods.map((p, i) => p.q ? i : -1).filter(i => i >= 0), ai = periods.map((p, i) => p.q ? -1 : i).filter(i => i >= 0);
+    if (!qi.length || !ai.length) return [{ name: sheet.name, periods, rows: out }];
+    const pick = (idx, name) => ({ name, periods: idx.map(i => periods[i]), rows: out.map(r => ({ label: r.label, values: idx.map(i => r.values[i]) })).filter(r => r.values.filter(v => v != null).length >= 1) });
+    const res = [pick(ai.length >= qi.length ? ai : qi, sheet.name), pick(ai.length >= qi.length ? qi : ai, sheet.name + (ai.length >= qi.length ? ' · QUARTERLY' : ' · ANNUAL'))];
+    return res.filter(t => t.periods.length >= 2 && t.rows.length);
   }
 
   // single-value items anywhere: price target, fair value, implied price, upside
-  const TARGET = /(price target|target price|fair value|intrinsic value|implied (share )?price|value per share|equity value per share|pt\b)/i;
+  // ranked: an explicit price target beats a fair value, which beats an implied/per-share value
+  const TARGETS = [/\b(price target|target price|12[- ]?m(onth)? target|\bPT\b)/i, /\b(fair value|intrinsic value)( per share)?\b/i,
+    /\b(implied (share |equity value per share |value per share )?price|implied value per share|(equity )?value per share)\b/i];
+  const SKIP = /\b(except|in (millions|thousands)|growth|%|margin|multiple|ebitda|revenue|wacc|rate)\b/i;
+  const colName = n => { let s = ''; n++; while (n) { const m = (n - 1) % 26; s = String.fromCharCode(65 + m) + s; n = (n - m - 1) / 26; } return s; };
   function targets(sheets) {
     const out = [];
     for (const s of sheets) for (const [r, row] of s.cells) for (const [c, v] of row) {
-      if (!isLabel(v) || !TARGET.test(v)) continue;
-      for (let k = 1; k <= 6; k++) { const x = row.get(c + k); if (typeof x === 'number' && isFinite(x) && x > 0) { out.push({ label: v.slice(0, 50), value: +x.toPrecision(10), sheet: s.name }); break; } if (isLabel(x)) break; }
-      if (out.length >= 12) return out;
+      if (!isLabel(v) || v.length > 60 || SKIP.test(v)) continue;
+      const rank = TARGETS.findIndex(re => re.test(v)); if (rank < 0) continue;
+      for (let k = 1; k <= 8; k++) {
+        const x = row.get(c + k);
+        if (typeof x === 'number' && isFinite(x) && x > 0 && x < 1e6 && !(Number.isInteger(x) && x >= 1990 && x <= 2100)) { out.push({ label: v.slice(0, 50), value: +x.toPrecision(10), sheet: s.name, rank, cell: colName(c + k) + (r + 1) }); break; }
+        if (isLabel(x)) break;
+      }
+      if (out.length >= 20) break;
     }
-    return out;
+    return out.sort((a, b) => a.rank - b.rank);
   }
 
   // Lines worth charting by default, in priority order.
   const KEY = [[/^(total )?(net )?(revenues?|sales)\b|^revenue/i, 'REVENUE'], [/gross (profit|margin)/i, 'GROSS'], [/ebitda/i, 'EBITDA'],
-    [/operating income|^ebit\b|^ebit$/i, 'EBIT'], [/^net income|net income to common/i, 'NET INCOME'], [/(diluted )?eps|earnings per share/i, 'EPS'],
+    [/operating income|income from operations|operating profit|^ebit\b/i, 'EBIT'], [/^net income|net income to common/i, 'NET INCOME'], [/(diluted )?eps|earnings per share/i, 'EPS'],
     [/free cash flow|^fcf/i, 'FCF']];
   function keyRows(tbl) {
     const picks = [];
@@ -151,11 +166,11 @@ const XLSX = (() => {
 
   async function extract(buf, asOfYear) {
     const sheets = await read(buf);
-    const tbls = sheets.map(s => tables(s, asOfYear)).filter(Boolean);
+    const tbls = sheets.flatMap(s => tables(s, asOfYear) || []);
     tbls.forEach(t => t.score = keyRows(t).length * 10 + Math.min(t.rows.length, 50) / 10);
     tbls.sort((a, b) => b.score - a.score);
     const main = tbls[0] || null;
     return { sheets: tbls.slice(0, 8).map(({ score, ...t }) => t), main: main?.name || null, keys: main ? keyRows(main) : [], targets: targets(sheets), sheetNames: sheets.map(s => s.name) };
   }
-  return { extract, read, period };
+  return { extract, read, period, targets };
 })();

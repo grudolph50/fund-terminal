@@ -134,7 +134,9 @@ pre.help{color:var(--white);white-space:pre-wrap;line-height:1.45}
 .mgrid { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr)); gap: 8px 16px; margin: 6px 0 10px; }
 .mchart .mct { color: var(--amber, #ffb000); font-size: 12px; margin: 4px 0 0; }
 th.est, td.est { background: rgba(42, 160, 216, 0.08); }
-.picks { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 6px 0; max-height: 260px; overflow: auto; }
-.pick { font-size: 12px; white-space: nowrap; }
+.picks { display: grid; grid-template-columns: repeat(auto-fill, minmax(260px, 1fr)); gap: 2px 16px; margin: 6px 0; max-height: 320px; overflow: auto; border: 1px solid var(--amber-dim); padding: 6px 8px; }
+form.f .pick { display: flex; align-items: center; gap: 8px; font-size: 12px; margin: 0; padding: 3px 0; color: var(--white); text-transform: none; cursor: pointer; min-width: 0; }
+form.f .pick input { width: 16px; height: 16px; flex: 0 0 16px; padding: 0; margin: 0; accent-color: #e0801a; }
+form.f .pick span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .lgd.inbar { display: inline-flex; margin: 0; }
 details summary { margin: 8px 0; cursor: pointer; }
